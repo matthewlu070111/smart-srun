@@ -54,6 +54,7 @@ func Serve(ctx context.Context, listener net.Listener, registry *Registry) error
 	defer callers.Wait()
 
 	slots := make(chan struct{}, MaxConcurrentConnections)
+	refuseSlots := make(chan struct{}, MaxConcurrentConnections)
 	failures := 0
 
 	for {
@@ -74,15 +75,24 @@ func Serve(ctx context.Context, listener net.Listener, registry *Registry) error
 		select {
 		case slots <- struct{}{}:
 		default:
-			// Refused rather than queued, and refused with a reason: a caller
-			// that got a silent EOF has no way to tell "too busy" from "the
-			// service died mid-request".
-			refuse(conn)
+			// Refused asynchronously in a bounded pool so a stalled excess
+			// connection cannot freeze Accept() for healthy callers.
+			select {
+			case refuseSlots <- struct{}{}:
+				callers.Go(func() {
+					defer func() { <-refuseSlots }()
+					refuse(ctx, conn)
+				})
+			default:
+				_ = conn.Close()
+			}
 			continue
 		}
 
 		callers.Go(func() {
 			defer func() { <-slots }()
+			stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
+			defer stopConn()
 			defer conn.Close()
 			serveOne(ctx, registry, conn)
 		})
@@ -104,7 +114,9 @@ func Serve(ctx context.Context, listener net.Listener, registry *Registry) error
 // connection. No new number: spec 03 fixes two deadlines and inventing a third
 // here would make the refusal path behave unlike everything else for no reason
 // anybody could look up.
-func refuse(conn net.Conn) {
+func refuse(ctx context.Context, conn net.Conn) {
+	stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopConn()
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(RequestReadDeadline))
 	_ = WriteResponse(conn, NewFailure("", domain.Errorf(domain.CodeBusy,
@@ -118,6 +130,7 @@ func refuse(conn net.Conn) {
 // serveOne checks who is calling before it reads anything they sent.
 func serveOne(ctx context.Context, registry *Registry, conn net.Conn) {
 	if err := verifyPeer(conn); err != nil {
+		_ = conn.SetWriteDeadline(time.Now().Add(ReadResponseDeadline))
 		_ = WriteResponse(conn, NewFailure("", err))
 		return
 	}

@@ -264,15 +264,15 @@ func (l Lifecycle) recordStopped() error {
 	deadline := clock.Now().Add(lockWait)
 
 	for {
+		if done, err := l.writeStoppedUnderLock(); done {
+			return err
+		}
 		if snapshot, err := ReadSnapshot(l.Paths); err == nil &&
 			snapshot.Service == ServiceStopped {
-			return l.clearSocket()
-		}
-		if done, err := l.writeStoppedUnderLock(); done {
-			if err != nil {
-				return err
-			}
-			return l.clearSocket()
+			// Another daemon may already have started and taken the lock before
+			// publishing its first running snapshot; never unlink the socket
+			// without holding daemon.lock.
+			return nil
 		}
 
 		now := clock.Now()
@@ -303,13 +303,28 @@ func (l Lifecycle) writeStoppedUnderLock() (bool, error) {
 		// caller needs from here is a file that says "stopped".
 		previous = Snapshot{}
 	}
-	return true, MarkStopped(l.Paths, previous.Enabled, previous.ConfigRevision,
-		previous.Version)
+	if err != nil || previous.Service != ServiceStopped {
+		if markErr := MarkStopped(l.Paths, previous.Enabled, previous.ConfigRevision,
+			previous.Version); markErr != nil {
+			return true, markErr
+		}
+	}
+	return true, l.clearSocket()
 }
 
 // clearSocket removes an endpoint with nothing behind it, so the next caller
 // sees the service is down instead of waiting for a dial that will be refused.
 func (l Lifecycle) clearSocket() error {
+	info, err := os.Lstat(l.Paths.Socket())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return domain.Errorf(domain.CodeInternal, "无法检查控制套接字").Wrap(err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return domain.Errorf(domain.CodeInternal, "控制套接字路径不是 Unix 套接字")
+	}
 	if err := os.Remove(l.Paths.Socket()); err != nil &&
 		!errors.Is(err, os.ErrNotExist) {
 		return domain.Errorf(domain.CodeInternal, "无法清理控制套接字").Wrap(err)

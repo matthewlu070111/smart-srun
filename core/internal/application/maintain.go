@@ -66,6 +66,12 @@ type accountState struct {
 	// inFlight is the action currently running for it, so the loop does not
 	// queue a second one behind the first.
 	inFlight string
+	// rejected stops automatic retries after CodeAuthRejected until config
+	// changes or a manual login succeeds.
+	rejected bool
+	// refused marks a coordinator refusal so nextWake sleeps briefly instead
+	// of spinning at 0ns when dueAt is already past.
+	refused bool
 	// sweepAction is the forced-logout action in flight for this account.
 	sweepAction string
 	sweepDueAt  time.Time
@@ -192,6 +198,9 @@ func (m *Maintainer) Run(ctx context.Context) error {
 		// the case this program exists for, and making the user wait out a
 		// full interval for the first login is the one moment it is most
 		// obviously not working.
+		for _, action := range m.takeResults() {
+			m.apply(action, m.clock.Now())
+		}
 		wake := m.tick(ctx, m.clock.Now())
 
 		timer := m.clock.NewTimerAt(wake)
@@ -283,9 +292,10 @@ func (m *Maintainer) maintain(ctx context.Context, cfg *domain.Config, now time.
 			continue
 		}
 		state := m.stateFor(target.AccountID)
-		if state.inFlight != "" || now.Before(state.dueAt) {
+		if state.inFlight != "" || state.rejected || now.Before(state.dueAt) {
 			continue
 		}
+		state.refused = false
 		m.queue(ctx, state, Request{
 			Kind:           KindMaintain,
 			CheckRevision:  true,
@@ -337,11 +347,13 @@ func (m *Maintainer) queue(ctx context.Context, state *accountState,
 	receipt, err := m.submit(ctx, request)
 	if err != nil {
 		// A refusal is the coordinator's to explain -- a full queue, a stopped
-		// service. The loop waits and tries again rather than treating it as an
-		// authentication failure, which would spend the account's backoff on
-		// something the account had nothing to do with.
+		// service, an active wizard or update. Mark refused so nextWake backs
+		// off instead of busy-spinning at 0ns when state.dueAt is already past,
+		// without charging the account's authentication backoff.
+		state.refused = true
 		return
 	}
+	state.refused = false
 	state.inFlight = receipt.ActionID
 	m.emit(MaintenanceEvent{Kind: kind, AccountID: request.AccountID,
 		Message: "已排队", At: now})
@@ -350,8 +362,14 @@ func (m *Maintainer) queue(ctx context.Context, state *accountState,
 // apply folds one finished action back into the account's state.
 func (m *Maintainer) apply(action Action, now time.Time) {
 	cfg := m.settings.Snapshot()
+	manualSwitch := action.Request.Kind == KindSwitchCampus || action.Request.Kind == KindSwitchHotspot
 	if action.Request.CheckRevision && action.Request.ConfigRevision != cfg.Revision {
-		return
+		// A manual switch that committed a new selection bumped cfg.Revision by 1
+		// before publishing; let applyQuietSwitch record that decision instead of
+		// dropping it and immediately kicking the user back off during quiet hours.
+		if !(manualSwitch && action.State == StateSucceeded && action.Request.ConfigRevision+1 == cfg.Revision) {
+			return
+		}
 	}
 	if m.applyQuietSwitch(action, cfg, now) {
 		return
@@ -373,11 +391,17 @@ func (m *Maintainer) apply(action Action, now time.Time) {
 		return
 	}
 	if action.ID != state.inFlight {
-		// A manual action, or one from before a restart. The loop does not own
-		// it and must not let it move the account's backoff.
+		// A successful manual login/relogin proves credentials now work and
+		// clears a prior AuthRejected stop without touching ordinary backoff.
+		if action.State == StateSucceeded &&
+			(action.Request.Kind == KindLogin || action.Request.Kind == KindRelogin) {
+			state.rejected = false
+			state.failures = 0
+		}
 		return
 	}
 	state.inFlight = ""
+	state.refused = false
 	if action.MaintenanceDeferred {
 		state.dueAt = now.Add(checkInterval(&cfg))
 		return
@@ -385,6 +409,7 @@ func (m *Maintainer) apply(action Action, now time.Time) {
 
 	switch action.State {
 	case StateSucceeded:
+		state.rejected = false
 		state.failures = 0
 		state.dueAt = now.Add(checkInterval(&cfg))
 		return
@@ -392,6 +417,15 @@ func (m *Maintainer) apply(action Action, now time.Time) {
 		// Spec 02 forbids replaying what a user stopped. The account simply
 		// becomes due again on the ordinary schedule.
 		state.dueAt = now.Add(checkInterval(&cfg))
+		return
+	}
+	if action.Code == domain.CodeAuthRejected {
+		// Do not retry rejected credentials in a loop (account lockout risk).
+		// Automatic retries resume only after a configuration change or a
+		// successful manual login.
+		state.rejected = true
+		state.failures = 0
+		state.dueAt = time.Time{}
 		return
 	}
 
@@ -467,7 +501,7 @@ func (m *Maintainer) nextWake(cfg *domain.Config, quiet policy.QuietState,
 		return soonest
 	}
 	for id, state := range m.accounts {
-		if m.manuallyPaused(*cfg, id) {
+		if m.manuallyPaused(*cfg, id) || state.rejected {
 			continue
 		}
 		if id == cfg.Selection.ActiveCampusID && m.quietSwitch.owned {
@@ -476,8 +510,15 @@ func (m *Maintainer) nextWake(cfg *domain.Config, quiet policy.QuietState,
 		if state.inFlight != "" || state.dueAt.IsZero() {
 			continue
 		}
-		if state.dueAt.Before(soonest) {
-			soonest = state.dueAt
+		due := state.dueAt
+		if state.refused && !due.After(now) {
+			// A refused submission stays immediately eligible if a change or
+			// result wakes the loop, but sleeps briefly on its own timer so an
+			// active wizard/update never spins the CPU at 100%.
+			due = now.Add(min(5*time.Second, checkInterval(cfg)))
+		}
+		if due.Before(soonest) {
+			soonest = due
 		}
 	}
 	if soonest.Before(now) {

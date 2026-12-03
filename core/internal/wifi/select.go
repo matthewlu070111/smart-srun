@@ -256,6 +256,9 @@ func (a Association) Joined() bool {
 // joined to it, and an association with no address is a client that joined and
 // got nothing -- reusing that means authenticating over a line with no way out.
 func (t Target) Satisfied(observed Association) bool {
+	if t.Security == SecurityUnknown {
+		return false
+	}
 	if !observed.Joined() || !observed.HasIPv4 {
 		return false
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 
 	"github.com/matthewlu070111/smart-srun/core/internal/domain"
@@ -50,6 +51,13 @@ func Decode(data []byte) (domain.Config, error) {
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&cfg); err != nil {
 		return domain.Config{}, decodeError(err)
+	}
+	if badField, ok := firstNonExactField(data, reflect.TypeOf(cfg)); !ok {
+		if badField == "" {
+			return domain.Config{}, domain.Errorf(domain.CodeInvalidConfig, "配置字段名不合法；字段名区分大小写")
+		}
+		return domain.Config{}, domain.FieldErrorf(domain.CodeInvalidConfig, badField,
+			"未知字段；字段名区分大小写")
 	}
 	return cfg, nil
 }

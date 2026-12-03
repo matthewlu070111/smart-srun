@@ -128,6 +128,11 @@ func (p *Pool) Get(accountID string, binding domain.Binding, gateway string) (*C
 func (p *Pool) Retire(accountID string, currentGeneration uint64) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if currentGeneration > 0 {
+		if seen, ok := p.newest[accountID]; !ok || currentGeneration > seen {
+			p.newest[accountID] = currentGeneration
+		}
+	}
 	return p.retireOlderLocked(accountID, currentGeneration)
 }
 

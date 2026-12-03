@@ -376,7 +376,11 @@ func rollback(ctx context.Context, store Store, paths Paths, journal *Journal) (
 
 	backup, present, err := paths.LoadBackup()
 	if err != nil {
-		return Outcome{}, err
+		journal.Phase = PhaseRecoveryRequired
+		_ = paths.SaveJournal(journal)
+		return Outcome{Phase: PhaseRecoveryRequired}, domain.Errorf(
+			domain.CodeRecoveryRequired,
+			"无线事务 %s 的备份文件无法读取，无法自动还原", journal.TaskID).Wrap(err)
 	}
 	if !present {
 		// The journal says there is something to undo and the values needed to
@@ -447,7 +451,9 @@ func rollback(ctx context.Context, store Store, paths Paths, journal *Journal) (
 		if entry.BeforePresent {
 			previous, exists := backup.Values[keyString(entry.Key)]
 			if backup.TaskID != journal.TaskID || !exists || journal.Hash(previous) != entry.BeforeHash {
-				return Outcome{}, domain.Errorf(domain.CodeRecoveryRequired, "无线事务备份与日志不符，已保留原文件")
+				journal.Phase = PhaseRecoveryRequired
+				_ = paths.SaveJournal(journal)
+				return Outcome{Phase: PhaseRecoveryRequired}, domain.Errorf(domain.CodeRecoveryRequired, "无线事务备份与日志不符，已保留原文件")
 			}
 			restore = append(restore, Change{
 				Key:    entry.Key,

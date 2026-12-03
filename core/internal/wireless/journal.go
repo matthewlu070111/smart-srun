@@ -273,7 +273,7 @@ func (p Paths) LoadJournal() (*Journal, bool, error) {
 		if os.IsNotExist(err) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, true, err
 	}
 	if journal.Version != JournalVersion && journal.Version != 1 {
 		// Left alone rather than guessed at. A record this build does not

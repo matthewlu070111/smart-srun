@@ -498,7 +498,8 @@ end
 -- supplies a URL here.
 local function failed_login_portal(action, config)
     if type(action) ~= "table" or tostring(action.kind or "") ~= "manual_login"
-        or tostring(action.state or "") ~= "failed" then
+        or tostring(action.state or "") ~= "failed"
+        or tostring(action.code or "") == "Busy" then
         return ""
     end
     local account = account_by_id(config or {}, tostring(action.account_id or ""))

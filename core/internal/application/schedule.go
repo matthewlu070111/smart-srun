@@ -142,13 +142,14 @@ func (c *Coordinator) onFinish(done completion) {
 		delete(c.busyLines, state.line)
 	}
 
+	alreadyTerminal := action.State.Terminal()
 	now := c.clock.Now()
 	switch {
-	case state.overdue && !action.State.Terminal():
+	case state.overdue && !alreadyTerminal:
 		action.transition(StateFailed, now)
 		action.Message = "动作超过总时限，已中止"
 		action.Code = domain.CodeDeadlineExceeded
-	case action.State.Terminal():
+	case alreadyTerminal:
 		// Cancelled or interrupted while running. The worker's own verdict does
 		// not reopen a terminal state.
 	default:
@@ -189,7 +190,12 @@ func (c *Coordinator) onFinish(done completion) {
 	}
 
 	c.retire(action)
-	c.publish(action)
+	// Cancelled/interrupted running actions were already published in onCancel
+	// or shutdown; publishing a second time duplicates action_result logs and
+	// can clobber a newer action's terminal note.
+	if !alreadyTerminal {
+		c.publish(action)
+	}
 }
 
 // onPhase records progress.

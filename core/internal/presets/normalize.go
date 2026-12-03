@@ -186,7 +186,11 @@ var unsafeID = regexp.MustCompile(`[^a-z0-9_.-]+`)
 // otherwise find nothing.
 func SafeID(value string) string {
 	text := unsafeID.ReplaceAllString(strings.ToLower(strings.TrimSpace(value)), "-")
-	return strings.Trim(text, "-")
+	text = strings.Trim(text, "-")
+	if text == "." || text == ".." {
+		return ""
+	}
+	return text
 }
 
 func normalizeSchool(raw rawSchool) (School, bool) {

@@ -132,15 +132,16 @@ func RunUpdate(ctx context.Context, args []string, stdout, stderr *os.File) int 
 }
 
 func prepareLocalUpdate(ctx context.Context, stdin io.Reader, stdout, stderr *os.File) int {
-	data, err := io.ReadAll(io.LimitReader(stdin, update.MaxStateBytes+1))
-	if err != nil || len(data) > update.MaxStateBytes {
+	const maxLocalInput = 2*update.MaxManifestBytes + 4096
+	data, err := io.ReadAll(io.LimitReader(stdin, maxLocalInput+1))
+	if err != nil || len(data) > maxLocalInput {
 		return onlineError(stderr, domain.Errorf(domain.CodeInvalidArgument, "本地更新清单过大或无法读取"))
 	}
 	var raw struct {
 		Manifest json.RawMessage `json:"manifest"`
 		Recovery json.RawMessage `json:"recovery"`
 	}
-	if err := config.DecodePatch(data, &raw); err != nil {
+	if err := config.DecodeBackupTransfer(data, &raw); err != nil {
 		return onlineError(stderr, err)
 	}
 	manifest, err := update.ParseManifest(raw.Manifest)

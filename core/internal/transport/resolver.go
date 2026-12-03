@@ -45,15 +45,31 @@ type Resolver struct {
 	// attempts counts server rotations, which is what gives a second server a
 	// turn when the first does not answer.
 	attempts int
-	// lastDialFailure keeps the error the dialer produced.
-	//
-	// net.DNSError has no Unwrap and keeps only a string, so a binding failure
-	// handed to the standard library does not survive the trip back: the
-	// caller would be told the name could not be resolved when the real
-	// problem is that this line cannot send anything at all. Those two send a
-	// user to completely different places, so the error is kept here where it
-	// is still whole.
-	lastDialFailure error
+}
+
+type lookupFailureKey struct{}
+
+// lookupFailure keeps the most recent dial error for one LookupIPv4 call.
+//
+// net.DNSError has no Unwrap and keeps only a string, so a binding failure
+// handed to the standard library does not survive the trip back. Storing it
+// per-lookup in the context prevents concurrent lookups or a later successful
+// fallback server from bleeding failures across calls.
+type lookupFailure struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (f *lookupFailure) set(err error) {
+	f.mu.Lock()
+	f.err = err
+	f.mu.Unlock()
+}
+
+func (f *lookupFailure) get() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.err
 }
 
 // NewResolver builds a resolver for one binding.
@@ -141,22 +157,10 @@ func (r *Resolver) dialToServer(ctx context.Context, network, _ string) (net.Con
 	// property T13 is about.
 	conn, err := r.dialer.DialContext(ctx, network,
 		net.JoinHostPort(server.String(), strconv.Itoa(port)))
-	if err != nil {
-		r.mu.Lock()
-		r.lastDialFailure = err
-		r.mu.Unlock()
+	if tracker, ok := ctx.Value(lookupFailureKey{}).(*lookupFailure); ok {
+		tracker.set(err)
 	}
 	return conn, err
-}
-
-// takeDialFailure returns and clears the last dial error, so one lookup's
-// failure cannot be reported against the next.
-func (r *Resolver) takeDialFailure() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	err := r.lastDialFailure
-	r.lastDialFailure = nil
-	return err
 }
 
 // lookupBudget is DNSTimeout, or less when the caller's own deadline is
@@ -200,15 +204,16 @@ func (r *Resolver) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, e
 		return []netip.Addr{address}, nil
 	}
 
+	failure := &lookupFailure{}
+	ctx = context.WithValue(ctx, lookupFailureKey{}, failure)
 	ctx, cancel := context.WithTimeout(ctx, lookupBudget(ctx))
 	defer cancel()
-	r.takeDialFailure()
 
 	// ip4 only: an AAAA answer would be dialed over a route this binding does
 	// not describe.
 	addresses, err := r.inner.LookupNetIP(ctx, "ip4", host)
 	if err != nil {
-		return nil, r.classify(host, err)
+		return nil, r.classify(host, err, failure.get())
 	}
 
 	out := make([]netip.Addr, 0, len(addresses))
@@ -226,13 +231,13 @@ func (r *Resolver) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, e
 
 // classify keeps a binding problem from being reported as a name that does not
 // exist. The two send the user to completely different places.
-func (r *Resolver) classify(host string, err error) error {
+func (r *Resolver) classify(host string, err, dialFailure error) error {
 	// Checked first, and taken from the dial hook rather than from the chain:
 	// the standard library's DNSError does not carry the cause, so by the time
 	// the error arrives here the binding failure exists only in the copy kept
 	// aside. Without this, a line that cannot send anything reports the name
 	// as unresolvable and the user goes looking at their DNS settings.
-	if dialFailure := r.takeDialFailure(); dialFailure != nil {
+	if dialFailure != nil {
 		if code, ok := domain.CodeOf(dialFailure); ok &&
 			code == domain.CodeBindingUnavailable {
 			return dialFailure

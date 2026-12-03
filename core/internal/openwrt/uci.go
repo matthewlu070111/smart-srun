@@ -303,7 +303,10 @@ func ParseUCIChanges(data []byte) ([]UCIChange, error) {
 		position = next
 
 		change := UCIChange{Kind: UCIChangeSet, Key: strings.TrimSpace(key)}
-		if trimmed, ok := strings.CutSuffix(change.Key, "+"); ok {
+		if trimmed, ok := strings.CutPrefix(change.Key, "-"); ok {
+			change.Kind = UCIChangeDelete
+			change.Key = trimmed
+		} else if trimmed, ok := strings.CutSuffix(change.Key, "+"); ok {
 			change.Kind = UCIChangeAppend
 			change.Key = trimmed
 		}

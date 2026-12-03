@@ -93,7 +93,19 @@ func (a gatewayAnswer) code() string {
 	if trimmed := strings.TrimSpace(a.Error); trimmed != "" {
 		return trimmed
 	}
-	return strings.Trim(string(a.ResultValue), `"`)
+	raw := strings.TrimSpace(string(a.ResultValue))
+	if raw == "" || raw == "null" {
+		return ""
+	}
+	return strings.Trim(raw, `"`)
+}
+
+func (a gatewayAnswer) ecode() string {
+	raw := strings.TrimSpace(string(a.ECode))
+	if raw == "" || raw == "null" {
+		return ""
+	}
+	return strings.Trim(raw, `"`)
 }
 
 // identity is the account the answer names, with a separately reported realm
@@ -101,10 +113,11 @@ func (a gatewayAnswer) code() string {
 //
 // Only when user_name carries no realm of its own: a gateway that reports both
 // has already said which realm the session is on, and appending the other field
-// would invent "alice@cmcc@ctcc".
+// would invent "alice@cmcc@ctcc". A leading '@' on domain (common on SRun
+// portals such as "@cmcc") is trimmed so it never produces "alice@@cmcc".
 func (a gatewayAnswer) identity() string {
 	name := trimIdentity(a.UserName)
-	realm := trimIdentity(a.Domain)
+	realm := strings.TrimLeft(trimIdentity(a.Domain), "@")
 	if name == "" || realm == "" || strings.ContainsRune(name, '@') {
 		return name
 	}
@@ -139,7 +152,7 @@ func interpret(payload json.RawMessage) (Result, error) {
 	switch {
 	case isOK(result.GatewayCode):
 		result.State = domain.AuthAccepted
-	case isAlreadyOnline(result.GatewayCode, result.GatewayMessage):
+	case isAlreadyOnline(result.GatewayCode, answer.ecode()+" "+result.GatewayMessage):
 		result.AlreadyOnline = true
 		// Not Accepted. Something is online; whether it is this account is a
 		// separate question, and answering it optimistically here is how a

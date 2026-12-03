@@ -334,11 +334,19 @@ func (s *Store) Tail(query TailQuery) Page {
 	if len(s.records) > 0 {
 		oldest = s.records[0].sequence
 	}
-	// A cursor older than the window means the gap is real, not empty.
-	page.Dropped = query.Cursor > 0 && oldest > query.Cursor+1
+	cursor := query.Cursor
+	if cursor > s.sequence {
+		// Daemon restarted and sequence reset below the caller's last cursor;
+		// signal a gap and hand back the current in-memory window.
+		page.Dropped = true
+		cursor = 0
+	} else {
+		// A cursor older than the window means the gap is real, not empty.
+		page.Dropped = cursor > 0 && oldest > cursor+1
+	}
 
 	for _, record := range s.records {
-		if record.sequence <= query.Cursor {
+		if record.sequence <= cursor {
 			continue
 		}
 		if !query.Since.IsZero() && record.at.Before(query.Since) {
@@ -379,9 +387,24 @@ func (s *Store) Download(limit int) (string, error) {
 	}
 	defer file.Close()
 
+	info, err := file.Stat()
+	if err != nil {
+		return "", domain.Errorf(domain.CodeInternal, "无法读取日志").Wrap(err)
+	}
+	offset := max(info.Size()-MaxBytes, 0)
+	if offset > 0 {
+		if _, err := file.Seek(offset, io.SeekStart); err != nil {
+			return "", domain.Errorf(domain.CodeInternal, "无法读取日志").Wrap(err)
+		}
+	}
 	data, err := io.ReadAll(io.LimitReader(file, MaxBytes+1))
 	if err != nil {
 		return "", domain.Errorf(domain.CodeInternal, "无法读取日志").Wrap(err)
+	}
+	if offset > 0 {
+		if index := bytes.IndexByte(data, '\n'); index >= 0 {
+			data = data[index+1:]
+		}
 	}
 	text := strings.TrimRight(string(data), "\n")
 	if text == "" {
@@ -407,18 +430,18 @@ func (s *Store) Clear() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.path != "" {
+		if err := os.MkdirAll(filepath.Dir(s.path), DirMode); err != nil {
+			return domain.Errorf(domain.CodeInternal, "无法创建日志目录").Wrap(err)
+		}
+		if err := replaceFile(s.path, nil); err != nil {
+			s.sizeOK = false
+			return err
+		}
+	}
 	s.records = nil
 	s.dropped = 0
 	s.size = 0
 	s.sizeOK = true
-	if s.path == "" {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(s.path), DirMode); err != nil {
-		return domain.Errorf(domain.CodeInternal, "无法创建日志目录").Wrap(err)
-	}
-	if err := replaceFile(s.path, nil); err != nil {
-		return err
-	}
 	return nil
 }
