@@ -29,9 +29,11 @@ func (a *Authenticator) checkHotspot(ctx context.Context, cfg domain.Config, hot
 	level, probeErr := portalprobe.CheckConnectivity(ctx, line, a.probeURLs)
 	now, err := a.binder.ResolveBinding(ctx, cfg.STAIface, binding.Generation)
 	if err != nil {
+		a.invalidateLine(key, binding.Generation)
 		return domain.ConnectivityUnknown, err
 	}
 	if !sameLine(binding, now) {
+		a.invalidateLine(key, binding.Generation)
 		return domain.ConnectivityUnknown, domain.Errorf(domain.CodeBindingChanged, "检测期间热点客户端绑定发生变化")
 	}
 	observed, err := a.wireless.Association(ctx, hotspot.Radio)

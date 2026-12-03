@@ -47,22 +47,25 @@ type ConnectivityDiagnosis struct {
 }
 
 const (
-	fallbackUsed      = "used"
-	fallbackMultiWAN  = "skipped_multi_wan"
-	fallbackSwitching = "skipped_switch"
-	fallbackNoClient  = "unavailable"
-	viaBound          = "bound"
-	viaSystem         = "system"
+	fallbackUsed          = "used"
+	fallbackMultiWAN      = "skipped_multi_wan"
+	fallbackSwitching     = "skipped_switch"
+	fallbackActiveHotspot = "skipped_hotspot"
+	fallbackSecondaryLine = "skipped_secondary_line"
+	fallbackNoClient      = "unavailable"
+	viaBound              = "bound"
+	viaSystem             = "system"
 )
 
 // systemFallback reports whether the unbound system route may answer the
 // Internet question for this attempt, and if not, why.
 //
-// Only on a router with one uplink: with multi-WAN the default route may be a
-// different line, and its answer would say nothing about this one. Never while
-// switching to campus: the hotspot this switch is replacing can still own the
-// default route, and a 204 through it would retire a working uplink.
-func (a *Authenticator) systemFallback(p *attempt) (bool, string) {
+// Only on a router with one uplink: with multi-WAN, a secondary wired account,
+// or an active hotspot association, the default route may be a different line,
+// and its answer would say nothing about this one. Never while switching to
+// campus: the hotspot this switch is replacing can still own the default route,
+// and a 204 through it would retire a working uplink.
+func (a *Authenticator) systemFallback(ctx context.Context, p *attempt) (bool, string) {
 	switch {
 	case a.systemProbe == nil:
 		return false, fallbackNoClient
@@ -70,9 +73,21 @@ func (a *Authenticator) systemFallback(p *attempt) (bool, string) {
 		return false, fallbackMultiWAN
 	case p.kind == KindSwitchCampus || p.kind == KindQuietCampus:
 		return false, fallbackSwitching
-	default:
-		return true, fallbackUsed
 	}
+	cfg := a.settings.Snapshot()
+	if cfg.Selection.ActiveCampusID != "" && p.account.ID != cfg.Selection.ActiveCampusID {
+		return false, fallbackSecondaryLine
+	}
+	if p.account.IsWired() && a.wireless != nil && len(cfg.HotspotProfiles) > 0 {
+		if observed, err := a.wireless.Association(ctx, ""); err == nil && observed.Joined() {
+			for _, hotspot := range cfg.HotspotProfiles {
+				if hotspot.SSID != "" && observed.SSID == hotspot.SSID {
+					return false, fallbackActiveHotspot
+				}
+			}
+		}
+	}
+	return true, fallbackUsed
 }
 
 // Authentication and connectivity remain separate evidence. A timed-out probe
@@ -94,13 +109,15 @@ func (a *Authenticator) verifyConnectivity(ctx context.Context, p *attempt, mess
 		// still make every bound probe fail; the router's own route is then
 		// the better witness for "is the Internet reachable".
 		if err == nil && level != domain.ConnectivityInternetReachable {
-			allowed, reason := a.systemFallback(p)
+			allowed, reason := a.systemFallback(ctx, p)
 			diagnosis.Fallback = reason
 			if allowed {
 				system, systemErr := portalprobe.CheckConnectivityReport(ctx, a.systemProbe, a.probeURLs, portalprobe.SystemEndpointBudget)
 				diagnosis.System = system.Summary()
 				if systemErr == nil && system.Level == domain.ConnectivityInternetReachable {
 					level, diagnosis.Via = system.Level, viaSystem
+				} else if ctx.Err() != nil {
+					err = ctx.Err()
 				}
 			}
 		}

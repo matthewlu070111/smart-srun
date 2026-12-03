@@ -28,22 +28,40 @@ func (a *Authenticator) manualLogout(ctx context.Context, action Action, report 
 	switched.Observation = out.Observation
 	if observed := switched.Observation; observed != nil {
 		account, _ := cfg.CampusAccountByID(action.Request.AccountID)
-		// Wireless now describes a different network; a wired line may also
-		// have changed during netifd reload. Do not publish old binding evidence.
-		iface, err := lineInterface(cfg, account)
-		var current domain.Binding
-		if err == nil {
-			current, err = a.observeLine(ctx, account.ID, iface)
-		}
-		if !account.IsWired() || err != nil || current.Generation != observed.Generation {
-			observed.Auth, observed.Connectivity = domain.AuthUnknown, domain.ConnectivityUnknown
-			observed.Identity = ""
-			if err != nil {
+		if !account.IsWired() {
+			// The shared wireless STA now belongs to the hotspot (if switched)
+			// rather than the campus network. Do not probe the hotspot's IPv4
+			// under the campus account ID or pollute the campus observation.
+			if switched.State == StateSucceeded {
+				a.invalidateLine(account.ID, observed.Generation)
+				observed.Auth, observed.Connectivity = domain.AuthUnknown, domain.ConnectivityUnknown
+				observed.Identity = ""
 				observed.Link = domain.LinkMissing
 				observed.Line.Device, observed.Line.Address = "", ""
-			} else {
-				observed.Generation = current.Generation
-				observed.Line.Device, observed.Line.Address = current.L3Device, current.SourceIPv4.String()
+			}
+		} else {
+			// A wired line may have changed during netifd reload. Do not publish
+			// old binding evidence.
+			iface, err := lineInterface(cfg, account)
+			var current domain.Binding
+			if err == nil {
+				current, err = a.observeLine(ctx, account.ID, iface)
+			}
+			if err != nil || current.Generation != observed.Generation {
+				observed.Auth, observed.Connectivity = domain.AuthUnknown, domain.ConnectivityUnknown
+				observed.Identity = ""
+				if err != nil {
+					observed.Link = domain.LinkMissing
+					observed.Line.Device, observed.Line.Address = "", ""
+				} else {
+					observed.Generation = current.Generation
+					observed.Line.Device = current.L3Device
+					if current.SourceIPv4.IsValid() {
+						observed.Line.Address = current.SourceIPv4.String()
+					} else {
+						observed.Line.Address = ""
+					}
+				}
 			}
 		}
 	}

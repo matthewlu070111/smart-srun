@@ -305,6 +305,11 @@ func (t *Transaction) get(ctx context.Context, target, what string) (json.RawMes
 	}
 	defer transport.DrainAndClose(response.Body)
 
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return nil, domain.Errorf(domain.CodeProtocolInvalid,
+			"认证网关返回异常 HTTP 状态 %d", response.StatusCode)
+	}
+
 	body, err := transport.ReadBounded(response.Body,
 		transport.MaxAuthenticationBody, what)
 	if err != nil {

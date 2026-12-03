@@ -238,6 +238,9 @@ func (c *Coordinator) Run(ctx context.Context) error {
 	}
 
 	for {
+		if ctx.Err() != nil {
+			return c.shutdown(nil)
+		}
 		c.expire(c.clock.Now())
 		c.dispatch(ctx)
 
@@ -325,11 +328,18 @@ func (c *Coordinator) shutdown(pending *completion) error {
 	for {
 		select {
 		case <-stopped:
-			// A clean stop is not a failure. Returning ctx.Err() here would
-			// make every ordinary SIGTERM look like the daemon crashed, and
-			// procd would log it as one.
-			close(c.done)
-			return nil
+			// Drain any completion a worker sent right before exiting so its
+			// timings and retirement are not silently dropped when stopped wins
+			// the select race against c.finish.
+			for {
+				select {
+				case done := <-c.finish:
+					c.onFinish(done)
+				default:
+					close(c.done)
+					return nil
+				}
+			}
 		case <-grace.C():
 			// A worker is ignoring its cancellation. Closing done releases it
 			// if it is only blocked reporting a result, and reports the fault

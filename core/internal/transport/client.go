@@ -3,9 +3,12 @@ package transport
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 
 	"github.com/matthewlu070111/smart-srun/core/internal/domain"
 )
@@ -180,18 +183,58 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 }
 
 func (c *Client) classify(req *http.Request, err error) error {
-	if code, ok := domain.CodeOf(err); ok {
-		switch code {
+	// Return the underlying *domain.Error directly rather than the outer
+	// *url.Error, which embeds the full request URL (potentially carrying
+	// credentials in query parameters).
+	if typed, ok := errors.AsType[*domain.Error](err); ok {
+		switch typed.Code {
 		case domain.CodeBindingUnavailable, domain.CodeDNSFailure:
-			return err
+			return typed
 		}
 	}
-	if req.Context().Err() != nil {
+	cause := err
+	if urlErr, ok := errors.AsType[*url.Error](err); ok && urlErr.Err != nil {
+		cause = urlErr.Err
+	}
+	if isTLSError(cause) {
+		return domain.Errorf(domain.CodeTLSFailure,
+			"与 %s 的 TLS 握手或证书校验失败", req.URL.Host).Wrap(cause)
+	}
+	if req.Context().Err() != nil || errors.Is(cause, context.DeadlineExceeded) || isTimeoutError(cause) {
 		return domain.Errorf(domain.CodeDeadlineExceeded,
-			"请求 %s 超时或已取消", req.URL.Host).Wrap(err)
+			"请求 %s 超时或已取消", req.URL.Host).Wrap(cause)
 	}
 	return domain.Errorf(domain.CodeTransportFailure,
-		"请求 %s 失败", req.URL.Host).Wrap(err)
+		"请求 %s 失败", req.URL.Host).Wrap(cause)
+}
+
+func isTLSError(err error) bool {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.AlertError](err); ok {
+		return true
+	}
+	return false
+}
+
+func isTimeoutError(err error) bool {
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return true
+	}
+	return false
 }
 
 // Close releases the connections this client is holding.

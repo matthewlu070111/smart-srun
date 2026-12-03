@@ -16,24 +16,33 @@ package presets
 // hiding a draft and dropping it are different: dropping the remote draft of a
 // school the built-in catalogue lists as active would silently reinstate the
 // older entry, which is the opposite of what a draft update means.
+func schoolKey(shortName string) string {
+	if id := SafeID(shortName); id != "" {
+		return id
+	}
+	return shortName
+}
+
 func Merge(base, overlay []School) []School {
 	position := make(map[string]int, len(base))
 	merged := make([]School, 0, len(base)+len(overlay))
 
 	for _, school := range base {
-		if _, seen := position[school.ShortName]; seen {
+		key := schoolKey(school.ShortName)
+		if _, seen := position[key]; seen {
 			continue
 		}
-		position[school.ShortName] = len(merged)
+		position[key] = len(merged)
 		merged = append(merged, school)
 	}
 
 	for _, school := range overlay {
-		if at, seen := position[school.ShortName]; seen {
+		key := schoolKey(school.ShortName)
+		if at, seen := position[key]; seen {
 			merged[at] = school
 			continue
 		}
-		position[school.ShortName] = len(merged)
+		position[key] = len(merged)
 		merged = append(merged, school)
 	}
 	return merged
@@ -47,7 +56,7 @@ func Merge(base, overlay []School) []School {
 func Find(schools []School, shortName string) (School, bool) {
 	wanted := SafeID(shortName)
 	for _, school := range schools {
-		if school.ShortName == wanted {
+		if school.ShortName == wanted || SafeID(school.ShortName) == wanted {
 			return school, true
 		}
 	}

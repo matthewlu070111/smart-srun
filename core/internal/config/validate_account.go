@@ -54,6 +54,7 @@ func validateCampusAccounts(problems *domain.Errors, cfg domain.Config) {
 func validateCampusAccount(problems *domain.Errors,
 	field func(string) string, account domain.CampusAccount) {
 	checkBytes(problems, field("id"), account.ID, MaxIDBytes, true)
+	checkIdentifier(problems, field("id"), account.ID)
 	checkBytes(problems, field("label"), account.Label, MaxLabelBytes, false)
 	checkBytes(problems, field("user_id"), account.UserID, MaxUserIDBytes, true)
 	checkBytes(problems, field("password"), account.Password, MaxSecretBytes, false)
@@ -109,6 +110,15 @@ func validateLoginShape(problems *domain.Errors,
 	checkBytes(problems, field("login.type"), login.Type, MaxNameBytes, false)
 	checkBytes(problems, field("login.enc"), login.Enc, MaxNameBytes, false)
 	checkBytes(problems, field("login.info_prefix"), login.InfoPrefix, MaxNameBytes, false)
+	if login.InfoPrefix != "" {
+		trimmed := strings.TrimSpace(login.InfoPrefix)
+		for len(trimmed) > 2 && strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+			trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+		}
+		if trimmed == "" || strings.ContainsAny(trimmed, "{}") {
+			problems.Addf(field("login.info_prefix"), "不能包含不匹配或多余的花括号")
+		}
+	}
 	checkBytes(problems, field("login.os"), login.OS, MaxNameBytes, false)
 	checkBytes(problems, field("login.name"), login.Name, MaxNameBytes, false)
 

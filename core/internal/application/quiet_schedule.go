@@ -61,7 +61,8 @@ func (m *Maintainer) scheduleQuietSwitch(ctx context.Context, cfg *domain.Config
 		return
 	}
 	if quiet.Active && s.occurrence != quiet.Occurrence {
-		*s = quietSwitchState{occurrence: quiet.Occurrence}
+		inFlight := s.inFlight
+		*s = quietSwitchState{occurrence: quiet.Occurrence, inFlight: inFlight}
 	}
 	if s.inFlight != "" || now.Before(s.dueAt) {
 		return
@@ -104,11 +105,29 @@ func (m *Maintainer) applyQuietSwitch(action Action, cfg domain.Config, now time
 	s := &m.quietSwitch
 	if action.Request.Kind == KindSwitchCampus || action.Request.Kind == KindSwitchHotspot {
 		if action.State == StateSucceeded {
+			// Sync the revision when this manual switch itself committed the
+			// selection update, so the next tick does not treat it as an
+			// unrelated config change and wipe the quiet-hours state below.
+			if cfg.Revision != m.revision && action.Request.CheckRevision &&
+				action.Request.ConfigRevision+1 == cfg.Revision {
+				m.accounts = map[string]*accountState{}
+				m.reported = ""
+				m.revision = cfg.Revision
+			}
 			s.owned, s.done = false, true
 			quiet := policy.EvaluateQuiet(cfg.Quiet, action.StartedAt)
-			if action.Request.Kind == KindSwitchHotspot && cfg.Enabled && cfg.Failover.Enabled && quiet.Active {
-				*s = quietSwitchState{occurrence: quiet.Occurrence, hotspotID: action.Request.HotspotID,
-					done: true, owned: true}
+			if quiet.Active {
+				s.occurrence = quiet.Occurrence
+				if action.Request.Kind == KindSwitchCampus && action.Request.AccountID != "" {
+					// Manual override into campus during quiet hours: do not
+					// immediately force-logout the account the user just chose.
+					m.occurrence = quiet.Occurrence
+					m.sweep.Succeeded(quiet.Occurrence, action.Request.AccountID)
+				}
+				if action.Request.Kind == KindSwitchHotspot && cfg.Enabled && cfg.Failover.Enabled {
+					*s = quietSwitchState{occurrence: quiet.Occurrence, hotspotID: action.Request.HotspotID,
+						done: true, owned: true}
+				}
 			}
 		}
 		return false
