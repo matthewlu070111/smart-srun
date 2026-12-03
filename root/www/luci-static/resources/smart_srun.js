@@ -148,22 +148,28 @@
       xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
       xhr.timeout = 30000;
       var finished = false;
-      function finish(data) { if (finished) return; finished = true; done(data); }
+      function finish(data, rawText) { if (finished) return; finished = true; done(data, rawText); }
       xhr.onreadystatechange = function() {
         if (xhr.readyState !== 4) return;
-        var data = null;
-        if (xhr.status === 200) { try { data = JSON.parse(xhr.responseText); } catch (ignore) {} }
-        finish(data);
+        var data = null, rawText = '';
+        if (xhr.status === 200) {
+          rawText = String(xhr.responseText || '');
+          try { data = JSON.parse(rawText); } catch (ignore) {}
+        }
+        finish(data, rawText);
       };
-      xhr.onerror = xhr.ontimeout = function() { finish(null); };
+      xhr.onerror = xhr.ontimeout = function() { finish(null, ''); };
       xhr.send(body.join('&'));
     }
     exportButton.onclick = function() {
       exportButton.disabled = true;
-      post('config_export', {}, function(data) {
+      post('config_export', {}, function(data, rawText) {
         exportButton.disabled = false;
         if (!data || data.format !== 'smart-srun-config') { result.textContent = '导出失败，请重试'; return; }
-        var url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2) + '\n'], {type:'application/json'}));
+        // Preserve compact wire JSON verbatim so large valid backups near 512 KiB
+        // are not inflated past the import size limit by pretty-printing.
+        var payload = rawText && rawText.length ? rawText : JSON.stringify(data);
+        var url = URL.createObjectURL(new Blob([payload], {type:'application/json'}));
         var link = document.createElement('a');
         link.href = url; link.download = 'smart-srun-config.json';
         document.body.appendChild(link); link.click(); document.body.removeChild(link);
@@ -685,12 +691,15 @@
   // 用户自定义预设/运营商存储：真身在路由器侧 /etc/smart-srun/user-presets.json，
   // 页面渲染时经 #smart-user-preset-data 注入，增删后整份 POST 回写，跨设备共享。
   var USER_PRESETS_SET_URL = '/cgi-bin/luci/admin/services/smart_srun/user_presets_set';
-  var userPresetStore = { presets: [], operators: [] };
+  var userPresetStore = { presets: [], operators: [], revision: null };
 
   function normalizeUserStore(raw) {
-    var store = { presets: [], operators: [] };
+    var store = { presets: [], operators: [], revision: null };
     if (raw && raw.presets && raw.presets.length) store.presets = raw.presets;
     if (raw && raw.operators && raw.operators.length) store.operators = raw.operators;
+    if (raw && typeof raw.revision === 'number' && isFinite(raw.revision) && raw.revision >= 0) {
+      store.revision = Math.floor(raw.revision);
+    }
     return store;
   }
 
@@ -701,13 +710,24 @@
   function pushUserPresetStore(callback) {
     var fd = new FormData();
     fd.append('token', requestToken());
-    fd.append('data', JSON.stringify(userPresetStore));
+    if (typeof userPresetStore.revision === 'number' && isFinite(userPresetStore.revision) && userPresetStore.revision >= 0) {
+      fd.append('expected_revision', String(Math.floor(userPresetStore.revision)));
+    }
+    fd.append('data', JSON.stringify({
+      presets: userPresetStore.presets || [],
+      operators: userPresetStore.operators || []
+    }));
     var xhr = new XMLHttpRequest();
     xhr.open('POST', USER_PRESETS_SET_URL, true);
     xhr.onload = function() {
       var data = {};
       try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
       if (xhr.status === 200 && data.ok) {
+        if (typeof data.revision === 'number' && isFinite(data.revision) && data.revision >= 0) {
+          userPresetStore.revision = Math.floor(data.revision);
+        } else if (typeof userPresetStore.revision === 'number') {
+          userPresetStore.revision += 1;
+        }
         if (callback) callback(null);
       } else {
         if (callback) callback(new Error((data && data.message) ? data.message : ('HTTP ' + xhr.status)));
@@ -1284,9 +1304,25 @@
       id ? '编辑热点配置' : '新增热点配置',
       bodyHtml,
       function() {
-        document.getElementById('jm-encryption').value = item.encryption || 'psk2';
+        var encSel = document.getElementById('jm-encryption');
+        encSel.value = item.encryption || 'psk2';
         document.getElementById('jm-radio').value = item.radio || '';
         renderPasswordField('jm-key-field', 'jm-key', item.key || '');
+        function syncHotspotKey() {
+          var keyInput = document.getElementById('jm-key');
+          var keyField = document.getElementById('jm-key-field');
+          var open = encSel.value === 'none';
+          if (keyInput) {
+            keyInput.disabled = open;
+            if (open) keyInput.value = '';
+          }
+          if (keyField) {
+            var toggleBtn = keyField.querySelector('button');
+            if (toggleBtn) toggleBtn.disabled = open;
+          }
+        }
+        encSel.addEventListener('change', syncHotspotKey);
+        syncHotspotKey();
       },
       function() { window.smartModalSave(); }
     );
@@ -1428,7 +1464,8 @@
       refreshing = true;
       fetchJson('/cgi-bin/luci/admin/services/smart_srun/status?_=' + Date.now(), function(err, data) {
         refreshing = false;
-        if (err || !data || data.ok === false || typeof data.status !== 'string') {
+        var stoppedView = data && data.ok === false && data.service === 'stopped' && typeof data.status === 'string';
+        if (err || !data || (data.ok === false && !stoppedView) || typeof data.status !== 'string') {
           applyTone('offline');
           if (title.textContent !== '状态读取失败') title.textContent = '状态读取失败';
           meta.textContent = '无法获取连接信息，请稍后重试。';
@@ -1604,6 +1641,25 @@
     campusData = readJson('smart-campus-data', []);
     hotspotData = readJson('smart-hotspot-data', []);
     initUserPresetStore();
+    document.addEventListener('click', function(ev) {
+      var target = ev && ev.target;
+      while (target && target !== document) {
+        if (target.getAttribute) {
+          var action = target.getAttribute('data-smart-action');
+          if (action) {
+            var id = target.getAttribute('data-smart-id') || '';
+            if (action === 'edit-campus') window.smartEditCampus(id);
+            else if (action === 'delete-campus') window.smartDelete('campus', id);
+            else if (action === 'default-campus') window.smartSetDefault('campus', id);
+            else if (action === 'edit-hotspot') window.smartEditHotspot(id);
+            else if (action === 'delete-hotspot') window.smartDelete('hotspot', id);
+            else if (action === 'default-hotspot') window.smartSetDefault('hotspot', id);
+            return;
+          }
+        }
+        target = target.parentNode;
+      }
+    });
   }
 
   var LOG_LEVEL_WEIGHTS = { ALL: 0, DEBUG: 10, INFO: 20, WARN: 30, ERROR: 40 };
@@ -1630,6 +1686,8 @@
     window.__smartSrunLogInit = true;
     var logState = {
       refreshing: true,
+      inFlight: false,
+      generation: 0,
       timer: null,
       rawText: pre.textContent || '',
       displayLevel: levelFilter && levelFilter.value ? String(levelFilter.value).toUpperCase() : 'ALL'
@@ -1686,8 +1744,13 @@
 
     function refresh() {
       if (isPageHidden()) return;
+      if (logState.inFlight) return;
+      logState.inFlight = true;
+      var gen = logState.generation;
       fetchJson(buildLogUrl(LOG_LIVE_LINES, 'friendly', false), function(err, data) {
+        logState.inFlight = false;
         if (err || !data || typeof data.log !== 'string') return;
+        if (gen !== logState.generation || !logState.refreshing) return;
         logState.rawText = data.log;
         renderFromRaw();
       });
@@ -1702,6 +1765,7 @@
 
     function clearDisplay() {
       clearButton.disabled = true;
+      logState.generation += 1;
       var xhr = new XMLHttpRequest();
       xhr.open('POST', '/cgi-bin/luci/admin/services/smart_srun/log_clear', true);
       xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
@@ -1713,6 +1777,7 @@
           data = JSON.parse(xhr.responseText || '{}');
         } catch (e) {}
         if (xhr.status === 200 && data.ok) {
+          logState.generation += 1;
           logState.rawText = '';
           pre.innerHTML = '';
         } else {
@@ -1758,6 +1823,7 @@
     stopButton.addEventListener('click', function() {
       if (!logState.refreshing) return;
       logState.refreshing = false;
+      logState.generation += 1;
       setRefreshButtons();
     });
 
@@ -2212,26 +2278,58 @@
   }
 
   function wizWatchWifi() {
-    if (!wiz || !wiz.wifiJob || wiz.wifiState !== 'ready') return;
-    if (wiz.busy || wiz.xhr) { wiz.wifiTimer = setTimeout(wizWatchWifi, 10000); return; }
-    wizPost('setup_wifi', {action: 'status', job: wiz.wifiJob}, function(err, data) {
-      if (!err && data.state !== 'ready') {
-        wiz.wifiJob = ''; wiz.env = null;
+    var owner = wiz;
+    if (!owner || !owner.wifiJob || owner.wifiState !== 'ready') return;
+    if (owner.busy || owner.xhr || owner.watchXhr) { owner.wifiTimer = setTimeout(wizWatchWifi, 10000); return; }
+    var xhr = new XMLHttpRequest();
+    owner.watchXhr = xhr;
+    xhr.open('POST', '/cgi-bin/luci/admin/services/smart_srun/setup_wifi', true);
+    xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+    xhr.timeout = 5000;
+    var tokenNode = document.querySelector('input[name="token"]');
+    var token = tokenNode ? tokenNode.value : ((window.L && L.env) ? L.env.token : '');
+    function done(err, data) {
+      if (wiz !== owner || owner.watchXhr !== xhr) return;
+      owner.watchXhr = null;
+      if (!owner.root || !document.body.contains(owner.root) ||
+          !document.body.classList.contains('modal-overlay-active')) return;
+      if (!owner.wifiJob || owner.wifiState !== 'ready') return;
+      if (!err && data && data.state && data.state !== 'ready') {
+        owner.wifiJob = ''; owner.env = null;
         wizError(data.message || '无线连接已结束，请返回第一步重新连接。'); return;
       }
-      wiz.wifiTimer = setTimeout(wizWatchWifi, 10000);
-    }, 5000);
+      owner.wifiTimer = setTimeout(wizWatchWifi, 10000);
+    }
+    xhr.onload = function() {
+      var data = null;
+      if (xhr.status >= 200 && xhr.status < 300) { try { data = JSON.parse(xhr.responseText); } catch (e) {} }
+      done(data ? null : new Error('invalid'), data);
+    };
+    xhr.onerror = xhr.ontimeout = function() { done(new Error('network'), null); };
+    xhr.send('token=' + encodeURIComponent(token || '') + '&action=status&job=' + encodeURIComponent(owner.wifiJob));
   }
 
   function wizChangeWifi() {
     var owner = wiz;
     if (owner.wifiTimer) clearTimeout(owner.wifiTimer);
+    if (owner.watchXhr) { try { owner.watchXhr.abort(); } catch (e) {} owner.watchXhr = null; }
     owner.busy = 'wifi'; owner.error = ''; wizRender();
+    var deadline = Date.now() + 60000;
+    function clearWifiState() {
+      owner.wifiJob = ''; owner.wifiState = ''; owner.wifiMessage = ''; owner.env = null;
+      owner.wifiIface = ''; owner.wifiRadio = ''; owner.busy = ''; wizRender();
+    }
     function check() {
+      if (wiz !== owner) return;
       wizPost('setup_wifi', {action: 'status', job: owner.wifiJob}, function(err, data) {
-        if (!err && ['failed', 'cancelled', 'connected', 'done'].indexOf(data.state) !== -1) {
-          owner.wifiJob = ''; owner.wifiState = ''; owner.wifiMessage = ''; owner.env = null;
-          owner.wifiIface = ''; owner.wifiRadio = ''; wizRender(); return;
+        if (wiz !== owner) return;
+        if (!err && data && ['failed', 'cancelled', 'connected', 'done', 'missing'].indexOf(data.state) !== -1) {
+          clearWifiState(); return;
+        }
+        if (Date.now() > deadline) {
+          owner.wifiJob = ''; owner.wifiState = ''; owner.env = null;
+          wizError(err ? err.message : '恢复原无线配置超时，请刷新状态后重试。');
+          return;
         }
         owner.busy = 'wifi'; owner.wifiTimer = setTimeout(check, 2000);
       }, 10000);

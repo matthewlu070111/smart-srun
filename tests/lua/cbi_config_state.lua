@@ -111,7 +111,12 @@ for _, revision in ipairs({"16", "18", "", "-1", "1.5", "1e1", "9007199254740992
 end
 local recovered = request()
 assert(recovered.fields.school:cfgvalue() == "saved-school" and recovered.fields.enabled:cfgvalue() == "1")
-assert(recovered.fields._tables:cfgvalue():find("saved-campus", 1, true))
+local tables_out = recovered.fields._tables:cfgvalue()
+assert(tables_out:find("saved-campus", 1, true))
+assert(tables_out:find('data-smart-action="edit-campus"', 1, true), "H1: buttons must use data-smart-action")
+assert(tables_out:find('data-smart-id="c1"', 1, true), "H1: buttons must use data-smart-id")
+assert(not tables_out:find("smartEditCampus('c1'", 1, true), "H1: row buttons must not interpolate IDs into onclick")
+assert(not tables_out:find("smartDelete(", 1, true), "H1: delete buttons must not use inline onclick")
 local html = recovered.fields._overview_status:cfgvalue()
 assert(html:find('id="smart-srun-config-revision"', 1, true))
 assert(html:find('name="expected_revision" value="17"', 1, true))
@@ -154,4 +159,15 @@ assert(harness.redirect)
 available = false
 local status, err = harness.bridge.status()
 assert(status == nil and err.code == "Unavailable", "config read failure must propagate through status")
+
+-- H3: When the service is stopped, the unavailable form offers an explicit
+-- start_service POST action without auto-starting the daemon on GET.
+harness.responses["config.get"] = function()
+    return nil, {code = "ServiceStopped", message = "认证服务未在运行"}
+end
+local stopped_page = request()
+rejected(stopped_page)
+assert(stopped_page.fields._config_error:cfgvalue():find("start_service", 1, true),
+    "H3: stopped CBI page must provide a start_service button")
+for _, call in ipairs(harness.calls) do assert(not call.started, "GET must not auto-start service") end
 print("CBI unavailable/recovered/stale/racing/initial configuration checks passed")

@@ -508,6 +508,29 @@ equal("defaults.log_file_omit_info", defaults.log_file_omit_info, "1")
 equal("defaults.log_level", defaults.log_level, "INFO")
 rpc.call = real_call
 
+-- H4: OpenWrt nixio sock:recv returns boolean false on SO_RCVTIMEO (EAGAIN).
+-- rpc.call must return a structured DeadlineExceeded error instead of crashing.
+do
+    local nixio = require "nixio"
+    local jsonc = require "luci.jsonc"
+    local orig_socket, orig_stringify = nixio.socket, jsonc.stringify
+    jsonc.stringify = function() return '{"rpc_version":1,"request_id":"r1","method":"status.get"}' end
+    nixio.socket = function()
+        return {
+            setopt = function() return true end,
+            connect = function() return true end,
+            writeall = function(_, data) return #data end,
+            read = function() return false, 11, "Resource temporarily unavailable" end,
+            close = function() end,
+        }
+    end
+    local ok_call, result, rpc_err = pcall(rpc.call, "status.get")
+    nixio.socket, jsonc.stringify = orig_socket, orig_stringify
+    check("rpc.timeout_does_not_crash", ok_call == true, tostring(result))
+    check("rpc.timeout_returns_nil_result", result == nil, tostring(result))
+    equal("rpc.timeout_code", type(rpc_err) == "table" and rpc_err.code or nil, "DeadlineExceeded")
+end
+
 if failures > 0 then
     io.stderr:write(string.format("%d check(s) failed\n", failures))
     os.exit(1)

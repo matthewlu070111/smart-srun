@@ -350,4 +350,74 @@ assert(not multi:find("multi_wan_session", 1, true), multi)
 assert(multi:find("wan.test", 1, true), multi)
 assert(PORTAL_URL ~= nil)
 
+-- H2 & M9: user_presets_set must accept operators without nil USER_PRESETS_MAX_ITEMS
+-- and honor browser-supplied expected_revision for CAS.
+harness.reset()
+harness.responses["user_presets.set"] = { revision = 4 }
+local raw_up = '{"schema_version":2,"revision":3,"presets":[],"operators":[{"suffix":"cmcc","label":"移动"}]}'
+harness.parsed = {
+    [raw_up] = {
+        schema_version = 2,
+        revision = 3,
+        presets = {},
+        operators = { { suffix = "cmcc", label = "移动" } },
+    },
+}
+harness.form = {
+    expected_revision = "3",
+    data = raw_up,
+}
+controller.action_user_presets_set()
+harness.parsed = nil
+assert(harness.output.ok == true, harness.output.message or "user_presets_set failed")
+assert(harness.output.revision == 4, tostring(harness.output.revision))
+local up_call = assert(harness.last_call("user_presets.set"), "user_presets.set not called")
+assert(up_call.params.expected_revision == 3, tostring(up_call.params.expected_revision))
+
+-- H3: start_service action invokes rpc.ensure_running explicitly on POST.
+harness.reset()
+harness.form = { action = "start_service" }
+controller.action_enqueue()
+assert(harness.output.ok == true, harness.output.message or "start_service failed")
+assert(#harness.helpers == 1 and harness.helpers[1] == "service ensure-running", "start_service must call ensure_running")
+
+-- M2: ignore_quiet forwards ignore_quiet=true; Busy failures omit portal link.
+harness.reset()
+harness.responses["action.submit"] = { action_id = "q1", state = "queued" }
+harness.form = { action = "manual_login", account_id = "c1", ignore_quiet = "1" }
+controller.action_enqueue()
+assert(harness.last_call("action.submit").params.ignore_quiet == true, "ignore_quiet not forwarded")
+
+harness.reset()
+harness.form = { action_id = "busy-1" }
+harness.responses["action.get"] = { id = "busy-1", kind = "manual_login", state = "failed",
+    code = "Busy", account_id = "c1", message = "当前处于静默时段", ended_at = "2026-09-18T11:00:00Z" }
+harness.responses["config.get"] = CONFIG
+controller.action_status()
+assert(harness.output.last_action_portal_url == "", "Busy error must not offer school portal link")
+
+-- M8: password, key, and ssid preserve leading/trailing spaces verbatim.
+harness.reset()
+harness.responses["campus.upsert"] = { config_revision = 15 }
+harness.form = {
+    action = "add_campus", expected_revision = "11", access_mode = "wifi",
+    user_id = "fresh", password = "  pw  ", ssid = " Campus ",
+    base_url = "http://10.0.0.55",
+}
+controller.action_enqueue()
+local saved_acc = assert(harness.last_call("campus.upsert")).params.account
+assert(saved_acc.password == "  pw  ", "password was trimmed")
+assert(saved_acc.ssid == " Campus ", "ssid was trimmed")
+
+harness.reset()
+harness.responses["hotspot.upsert"] = { config_revision = 16 }
+harness.form = {
+    action = "add_hotspot", expected_revision = "11",
+    ssid = " MyAP ", encryption = "psk2", key = "  k  ",
+}
+controller.action_enqueue()
+local saved_hs = assert(harness.last_call("hotspot.upsert")).params.profile
+assert(saved_hs.ssid == " MyAP ", "hotspot ssid was trimmed")
+assert(saved_hs.key == "  k  ", "hotspot key was trimmed")
+
 print("controller actions probe: ok")
