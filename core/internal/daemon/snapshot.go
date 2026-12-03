@@ -234,10 +234,14 @@ func EnsureRuntimeDir(paths Paths) error {
 		return domain.Errorf(domain.CodeInternal,
 			"无法创建运行目录 %s", paths.Runtime).Wrap(err)
 	}
-	info, err := os.Stat(paths.Runtime)
+	info, err := os.Lstat(paths.Runtime)
 	if err != nil {
 		return domain.Errorf(domain.CodeInternal,
 			"无法检查运行目录 %s", paths.Runtime).Wrap(err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return domain.Errorf(domain.CodeInternal,
+			"运行目录 %s 不是普通目录", paths.Runtime)
 	}
 	if info.Mode().Perm() != RuntimeDirMode.Perm() {
 		if err := os.Chmod(paths.Runtime, RuntimeDirMode); err != nil {

@@ -152,7 +152,7 @@ func (d *Daemon) runVerification(ctx context.Context, request application.Reques
 		return identityFinding(identity, p.UserID), nil
 	}
 	shape := config.EffectiveLogin(config.Defaults(), domain.CampusAccount{Login: p.Login})
-	return verifyCandidates(ctx, tx, p, auth.Shape{N: shape.N, Type: shape.Type, Enc: shape.Enc, InfoPrefix: shape.InfoPrefix, OS: shape.OS, Name: shape.Name, DoubleStack: shape.DoubleStack}, report)
+	return verifyCandidates(ctx, tx, p, auth.Shape{N: shape.N, Type: shape.Type, Enc: shape.Enc, InfoPrefix: shape.InfoPrefix, OS: shape.OS, Name: shape.Name, DoubleStack: shape.DoubleStack, Alphabet: shape.Alphabet}, report)
 }
 
 func verifyCandidates(ctx context.Context, tx *auth.Transaction, p VerificationParams, shape auth.Shape, report func(application.Phase)) (VerificationResult, error) {

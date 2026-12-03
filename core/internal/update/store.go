@@ -239,7 +239,7 @@ func ReadStatus(paths Paths) (Status, error) {
 		if err != nil {
 			return Status{}, err
 		}
-		if !held && time.Since(task.CreatedAt) > 10*time.Second {
+		if status.Running && !held && time.Since(task.CreatedAt) > 10*time.Second {
 			status.Running, status.OK, status.Phase, status.Code = false, false, "recovery_required", domain.CodeRecoveryRequired
 			status.Message = "更新进程已停止；请运行 srunnet update recover 检查并恢复"
 		}

@@ -207,7 +207,7 @@ type Worker struct {
 }
 
 func (w Worker) Run(ctx context.Context) (result error) {
-	lock, err := acquireLock(w.Paths.WorkerLock())
+	lock, err := acquireLockRetry(w.Paths.WorkerLock(), 50*time.Millisecond)
 	if err != nil {
 		return err
 	}
@@ -402,7 +402,7 @@ func (w Worker) finish(task Task, version string, assets []Asset, phase, message
 	if err := w.Service.Health(ctx, version); err != nil {
 		return w.fail(task, err)
 	}
-	lock, err := acquireLock(w.Paths.ControlLock())
+	lock, err := acquireLockRetry(w.Paths.ControlLock(), 200*time.Millisecond)
 	if err != nil {
 		return w.fail(task, err)
 	}
@@ -418,21 +418,40 @@ func (w Worker) finish(task Task, version string, assets []Asset, phase, message
 	}
 	status := taskStatus(task, phase, message)
 	status.Running, status.OK, status.Installed = false, true, versions
-	status.RecoveryDirectory = w.Paths.Backup(task.JobID)
-	if task.RecoveryReady {
-		status.ConfigBackup = w.Paths.Backup(task.JobID)
+	cancelledBeforeInstall := phase == "cancelled" && !task.InstallStarted
+	if !cancelledBeforeInstall {
+		status.RecoveryDirectory = w.Paths.Backup(task.JobID)
+		if task.RecoveryReady {
+			status.ConfigBackup = w.Paths.Backup(task.JobID)
+		}
 	}
 	if err := writeState(w.Paths.Status(), status); err != nil {
 		return err
 	}
-	if err := writeState(filepath.Join(w.Paths.Backup(task.JobID), "result.json"), receiptFor(task)); err != nil {
-		return w.fail(task, err)
+	if !cancelledBeforeInstall {
+		if err := writeState(filepath.Join(w.Paths.Backup(task.JobID), "result.json"), receiptFor(task)); err != nil {
+			return w.fail(task, err)
+		}
 	}
 	if err := os.Remove(w.Paths.Journal()); err != nil {
 		return storageError(err)
 	}
 	if err := syncDirectory(filepath.Dir(w.Paths.Journal())); err != nil {
 		return err
+	}
+	if cancelledBeforeInstall {
+		// Preparation never crossed the install boundary; remove this task's
+		// empty/partial artifacts directly without writing a receipt that
+		// would displace older valid recovery backups.
+		r := receiptFor(task)
+		if err := errors.Join(
+			removeOwnedFiles(w.Paths.Temporary(task.JobID), r.TemporaryFiles, true),
+			removeOwnedFiles(w.Paths.Backup(task.JobID), r.BackupFiles, true),
+		); err != nil {
+			status.Message += "；旧更新文件清理未完成，下次更新前会重试"
+			return writeState(w.Paths.Status(), status)
+		}
+		return nil
 	}
 	if err := pruneCompleted(w.Paths, task.JobID); err != nil {
 		// Installed versions and health have passed. Cleanup failure is not
@@ -460,8 +479,15 @@ func QueueRecovery(paths Paths, executable string, launch func() error) (Task, e
 	if err != nil {
 		return Task{}, storageError(err)
 	}
-	if err := copyWorker(executable, paths.Worker()); err != nil {
-		return Task{}, err
+	// Preserve an intact private worker already staged by Begin (e.g., when
+	// /usr/bin/srunnet was damaged by a partial install); only re-copy if absent
+	// or invalid (such as after a reboot cleared tmpfs).
+	if info, statErr := os.Lstat(paths.Worker()); statErr != nil ||
+		!info.Mode().IsRegular() || info.Mode().Perm()&0o100 == 0 ||
+		info.Mode().Perm()&0o077 != 0 || info.Size() <= 0 || info.Size() > MaxPayloadBytes {
+		if err := copyWorker(executable, paths.Worker()); err != nil {
+			return Task{}, err
+		}
 	}
 	task.Recover, task.Phase, task.CreatedAt = true, "queued", time.Now().UTC()
 	if err := writeState(paths.Journal(), task); err != nil {

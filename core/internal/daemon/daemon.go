@@ -89,20 +89,21 @@ type Daemon struct {
 	capabilities openwrt.Capabilities
 	onError      func(error)
 
-	config        *config.Repository
-	store         *observe.Store
-	events        *logstore.Store
-	openProbe     func(ctx context.Context, iface string) (portal.Fetcher, func(), error)
-	probeGateways func(context.Context, string) ([]string, error)
-	actions       *application.Coordinator
-	observer      func(application.Action)
-	users         *presets.UserStore
-	publicPresets func() ([]presets.School, error)
-	configChanged func(uint64)
-	wizard        *wifiWizard
-	manualPauses  *manualPauses
-	updater       *updateController
-	wirelessState wirelessObservation
+	config              *config.Repository
+	store               *observe.Store
+	events              *logstore.Store
+	openProbe           func(ctx context.Context, iface string) (portal.Fetcher, func(), error)
+	probeGateways       func(context.Context, string) ([]string, error)
+	actions             *application.Coordinator
+	observer            func(application.Action)
+	users               *presets.UserStore
+	publicPresets       func() ([]presets.School, error)
+	configChanged       func(uint64)
+	switchConfigChanged func(uint64)
+	wizard              *wifiWizard
+	manualPauses        *manualPauses
+	updater             *updateController
+	wirelessState       wirelessObservation
 
 	// published is the last state an action was logged in, so a republication
 	// -- a cancellation arriving while the action is still running -- does not
@@ -316,10 +317,12 @@ func Run(ctx context.Context, options Options) error {
 		OnEvent: service.onMaintenanceEvent,
 	})
 
-	service.configChanged = func(revision uint64) {
+	applyConfigChanged := func(revision uint64, notifyMaintainer bool) {
 		service.store.ResetConfiguration(revision)
 		pool.Close()
-		maintainer.ConfigurationChanged()
+		if notifyMaintainer {
+			maintainer.ConfigurationChanged()
+		}
 		// The threshold follows the setting on the same transaction that
 		// changed it, so the first line after a save is already at the level
 		// the user just chose.
@@ -330,6 +333,8 @@ func Run(ctx context.Context, options Options) error {
 			logstore.F("revision", strconv.FormatUint(revision, 10)))
 		service.markDirty()
 	}
+	service.configChanged = func(revision uint64) { applyConfigChanged(revision, true) }
+	service.switchConfigChanged = func(revision uint64) { applyConfigChanged(revision, false) }
 	service.actions = application.New(application.Options{
 		Clock:    clock,
 		Runner:   manualPauseRunner{actions: runner, daemon: service},
@@ -358,6 +363,13 @@ func Run(ctx context.Context, options Options) error {
 			// The loop learns what happened from the same publication the
 			// status projection does, rather than polling for it.
 			maintainer.Observe(action)
+			// Manual switches defer maintainer.ConfigurationChanged until
+			// after Observe(action) so the loop processes the switch outcome
+			// before seeing the selection revision bump.
+			if action.State.Terminal() &&
+				(action.Request.Kind == application.KindSwitchCampus || action.Request.Kind == application.KindSwitchHotspot) {
+				maintainer.ConfigurationChanged()
+			}
 		},
 		// The store decides for itself whether an arriving observation is still
 		// current -- it holds the revision, generation and sequence rules -- so

@@ -11,3 +11,5 @@ core/testdata/** text eol=lf
 core/internal/**/testdata/** text eol=lf
 doc/school-presets.json text eol=lf
 root/lib/upgrade/keep.d/smart-srun text eol=lf
+root/etc/init.d/* text eol=lf
+Makefile text eol=lf

@@ -25,7 +25,7 @@ MAX_PAYLOAD = json.loads(
     (Path(__file__).resolve().parents[1] / "targets.json").read_text(encoding="utf-8")
 )["development_payload_limit_bytes"]
 NAMES = {"core": "smart-srun", "luci": "luci-app-smart-srun", "bundle": "luci-app-smart-srun-bundle"}
-STATUS_COMMAND = "if [ -x /var/run/smart-srun/update-worker ]; then /var/run/smart-srun/update-worker update status; else /usr/bin/srunnet update status; fi"
+STATUS_COMMAND = "if [ -x /var/run/smart-srun/update-worker ]; then /var/run/smart-srun/update-worker update status; rc=$?; if [ $rc -eq 126 ] || [ $rc -eq 127 ]; then /usr/bin/srunnet update status; else exit $rc; fi; else /usr/bin/srunnet update status; fi"
 
 
 def unique_object(pairs):

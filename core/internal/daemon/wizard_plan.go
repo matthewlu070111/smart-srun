@@ -220,7 +220,12 @@ func (w *deviceWireless) wizardPlan(ctx context.Context, p WifiSetupParams) (wiz
 		return wizardConnection{}, nil, domain.Errorf(domain.CodeConflict, "所选接口已有其他网络配置，未予修改")
 	}
 	for _, section := range uc.SectionsOfType(openwrt.SectionWifiIface) {
-		if section.Name != connection.Section && slices.Contains(strings.Fields(section.Get("network")), iface) {
+		val, _ := section.Lookup("network")
+		nets := strings.Fields(val.Text)
+		if val.IsList {
+			nets = val.List
+		}
+		if section.Name != connection.Section && slices.Contains(nets, iface) {
 			return wizardConnection{}, nil, domain.Errorf(domain.CodeConflict, "所选接口已被其他无线配置使用")
 		}
 	}

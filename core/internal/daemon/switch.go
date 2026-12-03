@@ -50,7 +50,11 @@ func (d *Daemon) finishSwitch(action application.Action, outcome application.Out
 	})
 	revision := d.config.Revision()
 	if revision != before.Revision {
-		d.configChanged(revision)
+		if d.switchConfigChanged != nil {
+			d.switchConfigChanged(revision)
+		} else {
+			d.configChanged(revision)
+		}
 	}
 	if err != nil {
 		// The line may already have changed; do not claim a config write error

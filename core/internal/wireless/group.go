@@ -67,10 +67,19 @@ func BeginGroup(ctx context.Context, store Store, paths Paths, plan GroupPlan, n
 	if plan.TaskID == "" || len(plan.Packages) == 0 || len(plan.Packages) > 3 || plan.ConfirmWithin <= 0 {
 		return nil, domain.Errorf(domain.CodeInvalidArgument, "无线组合事务计划无效")
 	}
-	if _, found, err := LoadGroup(store, paths, now); err != nil {
+	if existing, found, err := LoadGroup(store, paths, now); err != nil {
 		return nil, err
 	} else if found {
-		return nil, domain.Errorf(domain.CodeConflict, "上次无线向导尚未收尾")
+		switch existing.record.Phase {
+		case PhaseCommitted, PhaseRolledBack:
+			if err := existing.clear(); err != nil {
+				return nil, err
+			}
+		case PhaseRecoveryRequired:
+			return nil, domain.Errorf(domain.CodeRecoveryRequired, "上次无线向导需要人工恢复")
+		default:
+			return nil, domain.Errorf(domain.CodeConflict, "上次无线向导尚未收尾")
+		}
 	}
 	salt, err := newSalt()
 	if err != nil {
@@ -105,7 +114,9 @@ func BeginGroup(ctx context.Context, store Store, paths Paths, plan GroupPlan, n
 	}
 	g.record.Phase = PhaseBackedUp
 	if err := g.save(); err != nil {
-		return nil, err
+		undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+		defer cancel()
+		return nil, errors.Join(err, g.Rollback(undo))
 	}
 	return g, nil
 }
@@ -331,6 +342,11 @@ func (g *Group) Recover(ctx context.Context, revision uint64, config []byte) err
 	}
 	if g.record.Phase == PhaseRecoveryRequired {
 		return domain.Errorf(domain.CodeRecoveryRequired, "无线向导仍需人工恢复")
+	}
+	if g.record.Phase == PhasePlanned || g.record.Phase == PhaseBackedUp {
+		// Nothing was applied to live UCI; clear the unfinished group record
+		// regardless of later configuration revisions.
+		return g.Rollback(ctx)
 	}
 	if g.record.SaveRevision == revision && g.record.SaveHash != "" && g.record.SaveHash == g.configurationHash(config) {
 		return g.Confirm()

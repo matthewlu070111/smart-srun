@@ -54,7 +54,13 @@ func runConfigValidate(args []string, stdout, stderr *os.File) int {
 		data, err = io.ReadAll(io.LimitReader(os.Stdin, config.MaxConfigBytes+1))
 	case 1:
 		source = args[0]
-		data, err = os.ReadFile(args[0])
+		file, openErr := os.Open(args[0])
+		if openErr != nil {
+			err = openErr
+		} else {
+			data, err = io.ReadAll(io.LimitReader(file, config.MaxConfigBytes+1))
+			file.Close()
+		}
 	default:
 		fmt.Fprintln(stderr, "用法：srunnet config validate [文件]")
 		return ExitInvalidInput

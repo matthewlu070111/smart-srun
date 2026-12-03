@@ -247,6 +247,26 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "target identity"):
                 manifest.generate([path])
 
+    def test_installed_payload_limit_follows_targets_json(self):
+        # H18: make_go_manifest.py must accept measured payloads above 10 MiB up to
+        # targets.json's development_payload_limit_bytes (16 MiB).
+        limit = json.loads((ROOT / "targets.json").read_text(encoding="utf-8"))["development_payload_limit_bytes"]
+        with tempfile.TemporaryDirectory() as directory:
+            path, _, record, _ = self.fixture(directory)
+            size = 12 * 1024**2
+            self.assertLessEqual(size, limit)
+            record["artifacts"][0]["installed_payload_bytes"] = size
+            record["artifacts"][0]["files"] = {"usr/bin/srunnet": size}
+            path.write_text(json.dumps(record))
+            generated, _ = manifest.generate([path])
+            self.assertEqual(generated["assets"][0]["installed_bytes"], size)
+
+            record["artifacts"][0]["installed_payload_bytes"] = limit + 1
+            record["artifacts"][0]["files"] = {"usr/bin/srunnet": limit + 1}
+            path.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "payload"):
+                manifest.generate([path])
+
 
 if __name__ == "__main__":
     unittest.main()
