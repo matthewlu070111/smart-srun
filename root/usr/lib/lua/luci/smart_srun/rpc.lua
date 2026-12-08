@@ -33,9 +33,9 @@ local READ_CHUNK = 8192
 -- is indistinguishable from a broken one, and every method reachable from here
 -- answers from memory.
 local IO_TIMEOUT = 8
--- The helper waits up to five seconds for the socket and then gives up, so this
--- only has to be longer than that, not open-ended.
-local HELPER_TIMEOUT = 12
+-- The helper may stop a running daemon (up to 15s term_timeout + lock wait)
+-- or submit a background update plan (15s RPC + init launch).
+local HELPER_TIMEOUT = 25
 
 -- Two values the protocol needs and a Lua table cannot hold: an explicit JSON
 -- null, which is how an account clears its double_stack override, and an empty
@@ -115,7 +115,13 @@ local function read_frame(sock)
     local parts, total = {}, 0
     while true do
         local chunk = sock:read(READ_CHUNK)
-        if chunk == nil or chunk == "" then
+        -- nixio returns boolean false (with EAGAIN/EWOULDBLOCK) when SO_RCVTIMEO
+        -- expires, nil on transport error, and "" on EOF. Handle false explicitly
+        -- before taking #chunk so a timeout returns a clean error instead of crashing.
+        if chunk == false then
+            return fail("DeadlineExceeded", "等待认证服务响应超时")
+        end
+        if type(chunk) ~= "string" or chunk == "" then
             if total == 0 then
                 return fail("ServiceStopped", "认证服务没有返回响应")
             end
@@ -253,6 +259,7 @@ local function run_helper(argv)
             nixio.dup(null, nixio.stdin)
             nixio.dup(null, nixio.stdout)
             nixio.dup(null, nixio.stderr)
+            null:close()
         end
         nixio.exec(M.HELPER, unpack(argv))
         -- exec only returns when it failed.
@@ -275,6 +282,8 @@ local function run_helper(argv)
         nixio.nanosleep(0, 100000000)
         waited = waited + 1
     end
+    pcall(nixio.kill, pid, 15)
+    pcall(nixio.waitpid, pid, "nohang")
     return fail("DeadlineExceeded", "等待服务助手超时")
 end
 

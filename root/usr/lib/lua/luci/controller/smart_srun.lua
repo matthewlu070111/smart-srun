@@ -9,6 +9,7 @@ local rpc = require "luci.smart_srun.rpc"
 local bridge = require "luci.smart_srun.bridge"
 
 local LOG_TAIL_SOURCE_LINES = 2000
+local USER_PRESETS_MAX_ITEMS = 50
 
 local NETWORK_EVENTS = {
     bind_ip_resolved = true,
@@ -32,6 +33,18 @@ local NETWORK_EVENTS = {
     wifi_reload = true,
     sta_section_disabled = true,
     uci_wireless_update = true,
+    -- Go daemon network events (core/internal/logstore/events.go NetworkEvents)
+    config_action_queued = true,
+    action_started = true,
+    action_phase = true,
+    action_result = true,
+    maintain_queued = true,
+    retry_scheduled = true,
+    retry_cycle_end = true,
+    quiet_logout_queued = true,
+    line_conflict = true,
+    presets_refresh = true,
+    detect_probe = true,
 }
 
 local SYSLOG_TAGS = {
@@ -103,13 +116,24 @@ local function run_srunnet_json(args)
     -- The private worker copy remains executable throughout that interval and
     -- reads exactly the same fixed, bounded status files without starting RPC.
     local program = "/usr/bin/srunnet"
+    local used_worker = false
     if args == "update status" and fs.access("/var/run/smart-srun/update-worker", "x") then
         program = "/var/run/smart-srun/update-worker"
+        used_worker = true
     end
     local output = sys.exec(program .. " " .. args .. " 2>&1") or ""
     local parsed = jsonc.parse(output)
     if type(parsed) == "table" then
         return parsed
+    end
+    -- The worker unlinks its tmpfs copy at completion; if we raced that unlink,
+    -- retry once through the installed binary before surfacing a transient error.
+    if used_worker and fs.access("/usr/bin/srunnet", "x") then
+        output = sys.exec("/usr/bin/srunnet " .. args .. " 2>&1") or ""
+        parsed = jsonc.parse(output)
+        if type(parsed) == "table" then
+            return parsed
+        end
     end
     return {
         ok = false,
@@ -195,7 +219,7 @@ local function sanitize_user_preset(raw)
     end
     local name = util.trim(tostring(raw.name or ""))
     local short_name = util.trim(tostring(raw.short_name or ""))
-    if name == "" or not short_name:match("^custom%-[%w%-]+$") then
+    if name == "" or not short_name:match("^custom%-[%w_%-]+$") then
         return nil
     end
     local defaults_raw = type(raw.defaults) == "table" and raw.defaults or {}
@@ -272,15 +296,26 @@ function action_user_presets_set()
         return
     end
 
-    -- Read the current version first: the store has its own revision, and the
-    -- daemon refuses a save carrying a stale one rather than overwriting an
-    -- edit made from another tab.
-    local current, err = rpc.call("user_presets.get", nil)
-    if not current then
-        write_json_response({ ok = false, message = rpc.message(err, "无法读取用户预设") })
-        return
+    -- Prefer the browser-supplied revision so concurrent edits across tabs are
+    -- caught by Go's CAS check. Fall back to reading the current revision via
+    -- call_started only when a legacy caller omits expected_revision.
+    local raw_rev = http.formvalue("expected_revision")
+    local revision
+    if raw_rev ~= nil and tostring(raw_rev) ~= "" then
+        revision = bridge.config_revision(raw_rev)
+        if revision == nil then
+            write_json_response({ ok = false, message = "用户预设版本无效，请刷新页面后再保存" })
+            return
+        end
+    else
+        local current, err = rpc.call_started("user_presets.get", nil)
+        if not current then
+            write_json_response({ ok = false, message = rpc.message(err, "无法读取用户预设") })
+            return
+        end
+        revision = tonumber(current.revision) or 0
     end
-    local store = shape_user_preset_store(parsed, tonumber(current.revision) or 0)
+    local store = shape_user_preset_store(parsed, revision)
     local saved, save_err = rpc.call_started("user_presets.set", {
         expected_revision = store.revision,
         document = store,
@@ -291,6 +326,7 @@ function action_user_presets_set()
     end
     write_json_response({
         ok = true,
+        revision = tonumber(saved.revision) or (store.revision + 1),
         presets = #store.presets,
         operators = #store.operators,
     })
@@ -313,7 +349,7 @@ local function discovery_job(method)
     elseif action == "" or action == "start" then
         local params = {
             base_url = fv("base_url"), access_mode = fv("access_mode"),
-            iface = fv("iface"), ssid = fv("ssid"),
+            iface = fv("iface"), ssid = tostring(http.formvalue("ssid") or ""),
             school = fv("school"),
             ac_id = fv("ac_id"),
             idempotency_key = fv("idempotency_key"), session = session,
@@ -528,6 +564,9 @@ local function submit_daemon_action(action)
         idempotency_key = idempotency_key(action, requested_at),
         expected_revision = tonumber(config.revision) or 0,
     }
+    if fv("ignore_quiet") == "1" then
+        params.ignore_quiet = true
+    end
     if action == "switch_hotspot" then
         params.hotspot_id = tostring(selection.default_hotspot_id or "")
         if params.hotspot_id == "" then
@@ -577,14 +616,14 @@ local function campus_form()
         user_id = fv("user_id"),
         operator = fv("operator"),
         operator_suffix = fv("operator_suffix"),
-        password = fv("password"),
+        password = tostring(http.formvalue("password") or ""),
         access_mode = fv("access_mode"),
         wired_iface = fv("wired_iface"),
         network_interface = fv("network_interface"),
         auth_enabled = fv("auth_enabled"),
         base_url = normalize_base_url(fv("base_url")),
         ac_id = fv("ac_id"),
-        ssid = fv("ssid"),
+        ssid = tostring(http.formvalue("ssid") or ""),
         bssid = fv("bssid"),
         radio = fv("radio"),
         ap_selection = fv("ap_selection"),
@@ -615,6 +654,17 @@ function action_enqueue()
     if action == "force_stop" then
         local ok_force, message_force = handle_force_stop()
         write_json_response({ ok = ok_force, message = message_force, action = action, ts = os.time() })
+        return
+    end
+
+    if action == "start_service" then
+        local ok_start, err_start = rpc.ensure_running()
+        write_json_response({
+            ok = ok_start and true or false,
+            message = ok_start and "认证服务已启动" or rpc.message(err_start, "启动认证服务失败"),
+            action = action,
+            ts = os.time(),
+        })
         return
     end
 
@@ -664,8 +714,8 @@ function action_enqueue()
     elseif action == "add_hotspot" or action == "edit_hotspot" then
         local creating = action == "add_hotspot"
         local patch = bridge.hotspot_patch({
-            id = id, label = fv("label"), ssid = fv("ssid"),
-            encryption = fv("encryption"), key = fv("key"), radio = fv("radio"),
+            id = id, label = fv("label"), ssid = tostring(http.formvalue("ssid") or ""),
+            encryption = fv("encryption"), key = tostring(http.formvalue("key") or ""), radio = fv("radio"),
         }, { creating = creating })
         if patch.label == "" then
             patch.label = patch.ssid ~= "" and patch.ssid or "未命名热点"
@@ -1174,14 +1224,14 @@ local function structured_unix_ts(line)
     if not y then
         return nil
     end
-    return os.time({
-        year = tonumber(y),
-        month = tonumber(m),
-        day = tonumber(d),
-        hour = tonumber(hh),
-        min = tonumber(mm),
-        sec = tonumber(ss),
-    })
+    -- Daemon log timestamps are always rendered in Beijing time (UTC+8); convert
+    -- via civil UTC seconds so sorting and `since` filtering stay aligned with
+    -- syslog even on OpenWrt routers using default UTC local time.
+    local beijing_as_utc = bridge.utc_seconds(string.format("%s-%s-%sT%s:%s:%sZ", y, m, d, hh, mm, ss))
+    if not beijing_as_utc then
+        return nil
+    end
+    return beijing_as_utc - 8 * 3600
 end
 
 local function tail_text(text, lines)

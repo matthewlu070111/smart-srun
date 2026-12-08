@@ -89,9 +89,11 @@ func validateHotspots(problems *domain.Errors, cfg domain.Config) {
 			return fmt.Sprintf("hotspot_profiles[%d].%s", i, name)
 		}
 		checkBytes(problems, field("id"), hotspot.ID, MaxIDBytes, true)
+		checkIdentifier(problems, field("id"), hotspot.ID)
 		checkBytes(problems, field("label"), hotspot.Label, MaxLabelBytes, false)
 		checkBytes(problems, field("ssid"), hotspot.SSID, MaxNameBytes, true)
 		checkBytes(problems, field("radio"), hotspot.Radio, MaxNameBytes, false)
+		checkBytes(problems, field("encryption"), hotspot.Encryption, MaxNameBytes, false)
 		checkBytes(problems, field("key"), hotspot.Key, MaxSecretBytes, false)
 		if KeyRequired(hotspot.Encryption) && hotspot.Key == "" {
 			problems.Addf(field("key"), "加密方式为 %s 时必须填写密码", hotspot.Encryption)
@@ -149,10 +151,12 @@ func validateSchoolExtra(problems *domain.Errors, cfg domain.Config) {
 				problems.Addf(field, "数组元素过多")
 			}
 			for _, item := range typed {
-				if _, ok := item.(string); !ok {
+				text, ok := item.(string)
+				if !ok {
 					problems.Addf(field, "多选项的元素必须是字符串")
 					break
 				}
+				checkBytes(problems, field, text, MaxNameBytes, false)
 			}
 		default:
 			problems.Addf(field, "策略私有字段只接受字符串、布尔值、数字或字符串数组")
@@ -168,6 +172,27 @@ func checkBytes(problems *domain.Errors, field, value string, limit int, require
 	}
 	if len(value) > limit {
 		problems.Addf(field, "超过 %d 字节上限（实际 %d 字节）", limit, len(value))
+	}
+}
+
+// checkIdentifier restricts account and hotspot IDs to safe ASCII characters so
+// identifiers cannot inject markup, scripts, quotes, or path segments.
+func checkIdentifier(problems *domain.Errors, field, value string) {
+	if value == "" {
+		return
+	}
+	if value == "." || value == ".." {
+		problems.Addf(field, "不能为 . 或 ..")
+		return
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+		if !ok {
+			problems.Addf(field, "只能包含英文字母、数字、下划线、连字符或点号")
+			return
+		}
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/matthewlu070111/smart-srun/core/internal/domain"
@@ -54,8 +55,12 @@ func DetectEnvironment(ctx context.Context, client Fetcher, endpoints []string, 
 			return true
 		}
 		for _, endpoint := range endpoints {
-			check, err := url.Parse(endpoint)
-			if err == nil && parsed.Hostname() == check.Hostname() {
+			normalized := Address(endpoint)
+			if normalized == "" {
+				continue
+			}
+			check, err := url.Parse(normalized)
+			if err == nil && strings.EqualFold(parsed.Hostname(), check.Hostname()) {
 				return true
 			}
 		}

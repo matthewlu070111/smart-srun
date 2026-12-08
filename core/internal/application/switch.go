@@ -65,7 +65,9 @@ func (a *Authenticator) switchCampus(ctx context.Context, action Action, report 
 		before := a.seen[account.ID]
 		a.mu.Unlock()
 		report(PhaseRetire)
+		retireFailed := false
 		if err := a.wireless.Retire(ctx); err != nil {
+			retireFailed = true
 			outcome.State = StateFailed
 			outcome.Code = domain.CodeRecoveryRequired
 			outcome.Message = "有线账号已认证，但旧无线出口未能确认退出：" + userMessage(err)
@@ -74,14 +76,24 @@ func (a *Authenticator) switchCampus(ctx context.Context, action Action, report 
 		// authentication across a DHCP/device change caused by that reload.
 		now, err := a.observeLine(ctx, account.ID, account.WiredIface)
 		if err != nil || !sameLine(before, now) {
-			outcome.State, outcome.Code = StateFailed, domain.CodeBindingChanged
-			outcome.Message = "无线出口处理后有线绑定发生变化或无法确认，需要重新检查连接"
+			if !retireFailed {
+				outcome.State, outcome.Code = StateFailed, domain.CodeBindingChanged
+				outcome.Message = "无线出口处理后有线绑定发生变化或无法确认，需要重新检查连接"
+			}
 			if observation := outcome.Observation; observation != nil {
 				observation.Auth, observation.Connectivity = domain.AuthUnknown, domain.ConnectivityUnknown
+				observation.Identity = ""
 				if err != nil {
 					observation.Link = domain.LinkMissing
+					observation.Line.Device, observation.Line.Address = "", ""
 				} else {
 					observation.Generation = now.Generation
+					observation.Line.Device = now.L3Device
+					if now.SourceIPv4.IsValid() {
+						observation.Line.Address = now.SourceIPv4.String()
+					} else {
+						observation.Line.Address = ""
+					}
 				}
 			}
 		}
@@ -183,16 +195,16 @@ func (a *Authenticator) switchHotspot(ctx context.Context, action Action,
 	}
 
 	if err := a.moveTo(ctx, dest, report); err != nil {
-		return a.failBack(ctx, cfg, dest, err, report)
+		return a.failBack(ctx, cfg, dest, err, false, report)
 	}
 	report(PhaseVerify)
 	level, err := a.checkHotspot(ctx, cfg, hotspot)
 	if err != nil {
-		return a.failBack(ctx, cfg, dest, err, report)
+		return a.failBack(ctx, cfg, dest, err, true, report)
 	}
 	if level != domain.ConnectivityInternetReachable {
 		if cfg.Failover.HotspotFailbackEnabled {
-			return a.failBack(ctx, cfg, dest, domain.Errorf(domain.CodeTransportFailure, "热点尚未确认互联网连通"), report)
+			return a.failBack(ctx, cfg, dest, domain.Errorf(domain.CodeTransportFailure, "热点尚未确认互联网连通"), true, report)
 		}
 		return Outcome{State: StateSucceeded, Message: "已连接热点 " + dest.label + "，但尚未确认互联网连通"}
 	}
@@ -241,7 +253,7 @@ func (a *Authenticator) moveTo(ctx context.Context, dest destination,
 // failed, you are back on the campus network" stops looking, and the radio is
 // on neither network.
 func (a *Authenticator) failBack(ctx context.Context, cfg domain.Config,
-	dest destination, cause error, report func(Phase)) Outcome {
+	dest destination, cause error, retireWiredSTA bool, report func(Phase)) Outcome {
 
 	outcome := failure(cause)
 	outcome.Message = "切换到" + dest.what + " " + dest.label + "失败：" + outcome.Message
@@ -255,8 +267,20 @@ func (a *Authenticator) failBack(ctx context.Context, cfg domain.Config,
 	}
 	previous, err := campusDestination(account)
 	if err != nil {
-		// A wired account has nothing to go back to on the radio, and that is
-		// not a failure of the failback -- there was nothing to undo.
+		// For a wired active campus account, if moveTo already brought up the
+		// hotspot STA before connectivity verification failed, retire that STA
+		// so the router is not left attached to a broken hotspot.
+		if retireWiredSTA && a.wireless != nil {
+			report(PhaseRetire)
+			if retireErr := a.wireless.Retire(ctx); retireErr != nil {
+				return Outcome{
+					State:       StateFailed,
+					Code:        domain.CodeRecoveryRequired,
+					Message:     outcome.Message + "，且未能退出已启用的热点无线：" + userMessage(retireErr),
+					Observation: outcome.Observation,
+				}
+			}
+		}
 		return outcome
 	}
 

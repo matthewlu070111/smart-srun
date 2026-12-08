@@ -29,6 +29,7 @@ local SCALAR_DEFAULTS = schema.SCALAR_DEFAULTS
 local config_revision
 local submitted_revision = bridge.config_revision(http.formvalue("expected_revision"))
 local config_error = nil
+local config_service_stopped = false
 local page_url = dispatcher.build_url("admin", "services", "smart_srun")
 
 local function render_js_asset_tag()
@@ -45,6 +46,7 @@ end
 local function load_cfg()
     local flat, err = bridge.config()
     if not flat then
+        config_service_stopped = rpc.service_stopped(err)
         config_error = rpc.message(err, "无法读取配置")
         return nil
     end
@@ -183,7 +185,7 @@ local function render_school_info_html(strategies)
     end
 
     return string.format([[
-<div id="smart-school-info" class="cbi-value-description" style="color:#14532d;opacity:0.9;display:block;line-height:1.6;">
+<div id="smart-school-info" style="margin-top:4px;opacity:0.9;display:block;line-height:1.6;">
   <div id="smart-school-doclink" style="display:block;">
     <a id="smart-school-doc-link" href="%s" target="_blank" rel="noopener noreferrer">认证策略说明</a>
   </div>
@@ -333,8 +335,18 @@ if config_error then
     local notice = unavailable:section(SimpleSection):option(DummyValue, "_config_error", "")
     notice.rawhtml = true
     function notice.cfgvalue()
+        local actions = '<a class="cbi-button" href="' .. util.pcdata(page_url) .. '">重新读取配置</a>'
+        if config_service_stopped then
+            local enqueue_url = dispatcher.build_url("admin", "services", "smart_srun", "enqueue")
+            actions = '<button type="button" id="smart-srun-start-service" class="cbi-button cbi-button-apply" style="margin-right:8px;">启动认证服务</button>'
+                .. actions
+                .. '<span id="smart-srun-start-service-msg" role="status" style="margin-left:8px;"></span>'
+                .. '<script>(function(){var btn=document.getElementById("smart-srun-start-service"),msg=document.getElementById("smart-srun-start-service-msg");if(!btn)return;btn.onclick=function(){btn.disabled=true;if(msg)msg.textContent="正在启动服务…";var t=document.querySelector("input[name=token]");var tok=t?t.value:((window.L&&L.env)?L.env.token:"");var x=new XMLHttpRequest();x.open("POST","'
+                .. util.pcdata(enqueue_url)
+                .. '",true);x.setRequestHeader("Content-Type","application/x-www-form-urlencoded; charset=UTF-8");x.onreadystatechange=function(){if(x.readyState!==4)return;btn.disabled=false;var d={};try{d=JSON.parse(x.responseText||"{}");}catch(e){}if(x.status===200&&d.ok===true){location.reload();return;}if(msg)msg.textContent=(d&&d.message)||"启动失败";};x.onerror=function(){btn.disabled=false;if(msg)msg.textContent="启动失败：网络错误";};x.send("action=start_service&token="+encodeURIComponent(tok||""));};})();</script>'
+        end
         return '<div role="alert"><p>无法加载可编辑配置：' .. util.pcdata(config_error)
-            .. '</p><a class="cbi-button" href="' .. util.pcdata(page_url) .. '">重新读取配置</a></div>'
+            .. '</p>' .. actions .. '</div>'
     end
     return unavailable
 end
@@ -700,8 +712,9 @@ function tables_html.cfgvalue()
     local current_mode = tostring(state.current_mode or "")
     local online_account_label = tostring(state.online_account_label or "")
     -- 部分学校（如南昌航空）rad_user_info 返回带后缀的完整账号，
-    -- 比对账号池条目时只取 @ 前主体
+    -- 比对账号池条目时比对 @ 前主体，并在双方都有后缀时核对后缀一致
     local online_account_main = online_account_label:match("^([^@]+)") or online_account_label
+    local online_account_suffix = online_account_label:match("^[^@]+@(.+)$") or ""
     local current_ssid = tostring(state.current_ssid or "")
     local current_bssid = tostring(state.current_bssid or "")
     local current_iface = tostring(state.current_iface or "")
@@ -745,12 +758,17 @@ function tables_html.cfgvalue()
                 and current_campus_access_mode == "wired"
                 and access_mode == "wired"
                 and current_iface == wired_iface
+            local campus_suffix = util.trim(tostring(a.operator_suffix or ""))
             local identity_match = campus_user ~= "" and online_account_main == campus_user
+                and (online_account_suffix == "" or campus_suffix == ""
+                    or online_account_suffix:lower() == campus_suffix:lower())
             local is_connected = false
-            if access_mode == "wired" then
-                is_connected = wired_match and identity_match
-            else
-                is_connected = wifi_match and identity_match
+            if is_active then
+                if access_mode == "wired" then
+                    is_connected = wired_match and identity_match
+                else
+                    is_connected = wifi_match and identity_match
+                end
             end
             if is_managed and next(wired_session) ~= nil then
                 is_connected = wired_session.online == true
@@ -778,7 +796,7 @@ function tables_html.cfgvalue()
                     badge_parts[#badge_parts + 1] = '<span style="display:inline-block;color:#d97706;font-weight:700;">待生效</span>'
                 end
             else
-                badge_parts[#badge_parts + 1] = ("<button type=\"button\" class=\"cbi-button\" style=\"font-size:12px;padding:1px 8px;\" onclick=\"smartSetDefault('campus','%s')\">设默认</button>"):format(util.pcdata(aid))
+                badge_parts[#badge_parts + 1] = ('<button type="button" class="cbi-button" style="font-size:12px;padding:1px 8px;" data-smart-action="default-campus" data-smart-id="%s">设默认</button>'):format(util.pcdata(aid))
             end
             local badge = table.concat(badge_parts, '<br>')
             campus_rows = campus_rows .. '<tr class="tr">'
@@ -793,8 +811,8 @@ function tables_html.cfgvalue()
                 .. '<td class="td">' .. (access_mode == "wired" and '—' or util.pcdata(schema.ap_selection_label(ap_selection)) .. (campus_bssid ~= "" and ('<br>' .. util.pcdata(campus_bssid)) or '')) .. '</td>'
                 .. '<td class="td">' .. util.pcdata(radio_labels[tostring(a.radio or "")] or tostring(a.radio or "自动")) .. '</td>'
                 .. '<td class="td cbi-section-actions"><div class="smart-action-cell">'
-                .. ("<button type=\"button\" class=\"cbi-button\" style=\"font-size:12px;padding:1px 8px;\" onclick=\"smartEditCampus('%s')\">编辑</button>"):format(util.pcdata(aid))
-                .. ("<button type=\"button\" class=\"cbi-button cbi-button-remove\" style=\"font-size:12px;padding:1px 8px;\" onclick=\"smartDelete('campus','%s')\">删除</button>"):format(util.pcdata(aid))
+                .. ('<button type="button" class="cbi-button" style="font-size:12px;padding:1px 8px;" data-smart-action="edit-campus" data-smart-id="%s">编辑</button>'):format(util.pcdata(aid))
+                .. ('<button type="button" class="cbi-button cbi-button-remove" style="font-size:12px;padding:1px 8px;" data-smart-action="delete-campus" data-smart-id="%s">删除</button>'):format(util.pcdata(aid))
                 .. '</div></td></tr>\n'
         end
     end
@@ -822,7 +840,7 @@ function tables_html.cfgvalue()
                     badge_parts[#badge_parts + 1] = '<span style="display:inline-block;color:#d97706;font-weight:700;">待生效</span>'
                 end
             else
-                badge_parts[#badge_parts + 1] = ("<button type=\"button\" class=\"cbi-button\" style=\"font-size:12px;padding:1px 8px;\" onclick=\"smartSetDefault('hotspot','%s')\">设默认</button>"):format(util.pcdata(hid))
+                badge_parts[#badge_parts + 1] = ('<button type="button" class="cbi-button" style="font-size:12px;padding:1px 8px;" data-smart-action="default-hotspot" data-smart-id="%s">设默认</button>'):format(util.pcdata(hid))
             end
             local badge = table.concat(badge_parts, '<br>')
             hotspot_rows = hotspot_rows .. '<tr class="tr">'
@@ -832,8 +850,8 @@ function tables_html.cfgvalue()
                 .. '<td class="td">' .. util.pcdata(tostring(h.encryption or "psk2")) .. '</td>'
                 .. '<td class="td">' .. util.pcdata(radio_labels[tostring(h.radio or "")] or tostring(h.radio or "自动")) .. '</td>'
                 .. '<td class="td cbi-section-actions"><div class="smart-action-cell">'
-                .. ("<button type=\"button\" class=\"cbi-button\" style=\"font-size:12px;padding:1px 8px;\" onclick=\"smartEditHotspot('%s')\">编辑</button>"):format(util.pcdata(hid))
-                .. ("<button type=\"button\" class=\"cbi-button cbi-button-remove\" style=\"font-size:12px;padding:1px 8px;\" onclick=\"smartDelete('hotspot','%s')\">删除</button>"):format(util.pcdata(hid))
+                .. ('<button type="button" class="cbi-button" style="font-size:12px;padding:1px 8px;" data-smart-action="edit-hotspot" data-smart-id="%s">编辑</button>'):format(util.pcdata(hid))
+                .. ('<button type="button" class="cbi-button cbi-button-remove" style="font-size:12px;padding:1px 8px;" data-smart-action="delete-hotspot" data-smart-id="%s">删除</button>'):format(util.pcdata(hid))
                 .. '</div></td></tr>\n'
         end
     end
@@ -850,6 +868,7 @@ function tables_html.cfgvalue()
     local user_presets_raw = "{}"
     local user_presets = rpc.call("user_presets.get", nil)
     if type(user_presets) == "table" and type(user_presets.document) == "table" then
+        user_presets.document.revision = tonumber(user_presets.revision) or tonumber(user_presets.document.revision) or 0
         user_presets_raw = jsonc.stringify(user_presets.document) or "{}"
     end
 
@@ -964,13 +983,15 @@ bind_text(switch_ready_timeout_seconds, "switch_ready_timeout_seconds")
 
 manual_terminal_check_max_attempts = s:taboption("advanced", Value, "manual_terminal_check_max_attempts", "手动登录/登出终态最大检查次数")
 function manual_terminal_check_max_attempts.validate(self, value)
-    if validate_non_negative_number(value) then
-        return value
+    local raw = util.trim(value or "")
+    local num = tonumber(raw)
+    if num and num == math.floor(num) and num >= 1 and num <= 20 then
+        return tostring(num)
     end
-    return nil, "手动终态检查次数必须是大于等于 0 的数字"
+    return nil, "手动终态检查次数必须是 1 到 20 的整数"
 end
 manual_terminal_check_max_attempts.placeholder = "5"
-bind_text(manual_terminal_check_max_attempts, "manual_terminal_check_max_attempts", validate_non_negative_number)
+bind_text(manual_terminal_check_max_attempts, "manual_terminal_check_max_attempts")
 
 manual_terminal_check_interval_seconds = s:taboption("advanced", Value, "manual_terminal_check_interval_seconds", "手动终态校验间隔（秒）")
 manual_terminal_check_interval_seconds.datatype = "uinteger"

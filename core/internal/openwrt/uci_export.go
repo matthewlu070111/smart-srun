@@ -33,7 +33,7 @@ func ParseUCIExport(pkg string, data []byte) (UCIConfig, error) {
 			}
 			seenPackage = true
 		case "config":
-			if !seenPackage || len(words) != 3 || words[1] == "" || !IsLogicalInterfaceName(words[2]) {
+			if !seenPackage || len(words) != 3 || words[1] == "" || !isUCISectionName(words[2]) {
 				return bad()
 			}
 			section = words[2]
@@ -42,7 +42,7 @@ func ParseUCIExport(pkg string, data []byte) (UCIConfig, error) {
 			}
 			c.ensure(section).Type = words[1]
 		case "option", "list":
-			if section == "" || len(words) != 3 || !IsLogicalInterfaceName(words[1]) {
+			if section == "" || len(words) != 3 || !isUCIOptionName(words[1]) {
 				return bad()
 			}
 			s := c.ensure(section)
@@ -75,4 +75,35 @@ func ParseUCIExport(pkg string, data []byte) (UCIConfig, error) {
 		return bad()
 	}
 	return c, nil
+}
+
+// isUCISectionName and isUCIOptionName accept valid UCI identifiers without
+// the 32-byte logical interface name cap: real /etc/config/firewall files
+// commonly carry longer user or third-party section and option names.
+func isUCISectionName(name string) bool {
+	if name == "" || len(name) > 256 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isUCIOptionName(name string) bool {
+	if name == "" || len(name) > 256 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
 }

@@ -18,7 +18,7 @@ import (
 // always are and what the baseline assumes. It is not a security decision this
 // package is entitled to make either way: the address comes from a catalogue,
 // and TLS to a gateway that does not speak it fails closed.
-var baseURLPattern = regexp.MustCompile(`^(https?)://([^/%?#]+)`)
+var baseURLPattern = regexp.MustCompile(`^(?i)(https?)://([^/%?#]+)`)
 var schemePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
 var hostPattern = regexp.MustCompile(`^([^/%?#]+)`)
 
@@ -32,7 +32,7 @@ func NormalizeBaseURL(value string) string {
 	}
 
 	if match := baseURLPattern.FindStringSubmatch(text); match != nil {
-		return match[1] + "://" + match[2]
+		return strings.ToLower(match[1]) + "://" + match[2]
 	}
 	if !schemePattern.MatchString(text) {
 		if host := hostPattern.FindStringSubmatch(text); host != nil && host[1] != "" {

@@ -17,6 +17,9 @@ import tempfile
 REPOSITORY = "matthewlu070111/smart-srun"
 KINDS = {"smart-srun": "core", "luci-app-smart-srun": "luci", "luci-app-smart-srun-bundle": "bundle"}
 CHECKS = ("build", "elf", "emulated_core", "openwrt_install", "hardware_core", "campus_auth")
+MAX_PAYLOAD = json.loads(
+    (Path(__file__).resolve().parents[1] / "targets.json").read_text(encoding="utf-8")
+)["development_payload_limit_bytes"]
 
 
 def firmware_compatibility(evidence):
@@ -140,7 +143,7 @@ def generate(records, evidence=None, internal=False, *, package_sources=None, ap
             if digest != artifact["sha256"] or size != artifact["bytes"] or not 0 < size <= 16 * 1024**2:
                 raise ValueError("Artifact bytes or checksum changed after build")
             installed = artifact["installed_payload_bytes"]
-            if type(installed) is not int or not isinstance(artifact["files"], dict) or any(type(size) is not int or size < 0 for size in artifact["files"].values()) or sum(artifact["files"].values()) != installed or not 0 < installed <= 10 * 1024**2:
+            if type(installed) is not int or not isinstance(artifact["files"], dict) or any(type(size) is not int or size < 0 for size in artifact["files"].values()) or sum(artifact["files"].values()) != installed or not 0 < installed <= MAX_PAYLOAD:
                 raise ValueError("Invalid measured installed payload")
             kind = KINDS[artifact["name"]]
             separator = "_" if fmt == "ipk" else "-"

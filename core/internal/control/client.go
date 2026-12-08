@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"strconv"
@@ -82,6 +83,8 @@ func (c Client) Call(ctx context.Context, method string, params any) (json.RawMe
 			"认证服务未在运行（无法连接 %s）", c.path()).Wrap(err)
 	}
 	defer conn.Close()
+	stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopConn()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		// One deadline for the whole exchange. A per-operation one would let a
@@ -91,10 +94,10 @@ func (c Client) Call(ctx context.Context, method string, params any) (json.RawMe
 
 	request := Request{RPCVersion: Version, RequestID: nextRequestID(),
 		Method: method, Params: encoded}
-	if err := writeRequest(conn, request); err != nil {
+	if err := writeRequest(ctx, conn, request); err != nil {
 		return nil, err
 	}
-	return readResponse(conn, request.RequestID)
+	return readResponse(ctx, conn, request.RequestID)
 }
 
 func encodeParams(params any) (json.RawMessage, error) {
@@ -109,7 +112,7 @@ func encodeParams(params any) (json.RawMessage, error) {
 	return encoded, nil
 }
 
-func writeRequest(conn net.Conn, request Request) error {
+func writeRequest(ctx context.Context, conn net.Conn, request Request) error {
 	encoded, err := json.Marshal(request)
 	if err != nil {
 		return domain.Errorf(domain.CodeInvalidArgument, "无法编码请求").Wrap(err)
@@ -122,20 +125,18 @@ func writeRequest(conn net.Conn, request Request) error {
 	for len(frame) > 0 {
 		written, err := conn.Write(frame)
 		if err != nil {
-			return domain.Errorf(domain.CodeServiceStopped,
-				"无法发送请求").Wrap(err)
+			return classifyClientIOError(ctx, err, "无法发送请求")
 		}
 		frame = frame[written:]
 	}
 	return nil
 }
 
-func readResponse(conn net.Conn, requestID string) (json.RawMessage, error) {
+func readResponse(ctx context.Context, conn net.Conn, requestID string) (json.RawMessage, error) {
 	reader := bufio.NewReader(conn)
 	line, err := readLine(reader, MaxResponseBytes)
 	if err != nil {
-		return nil, domain.Errorf(domain.CodeServiceStopped,
-			"未能读到完整响应").Wrap(err)
+		return nil, classifyClientIOError(ctx, err, "未能读到完整响应")
 	}
 
 	var response Response
@@ -166,6 +167,16 @@ func readResponse(conn net.Conn, requestID string) (json.RawMessage, error) {
 		return nil, errorFromPayload(response.Error)
 	}
 	return response.Result, nil
+}
+
+func classifyClientIOError(ctx context.Context, err error, fallback string) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return domain.Errorf(domain.CodeCancelled, "本地请求已取消").Wrap(err)
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return domain.Errorf(domain.CodeDeadlineExceeded, "本地请求超时").Wrap(err)
+	}
+	return domain.Errorf(domain.CodeServiceStopped, "%s", fallback).Wrap(err)
 }
 
 // errorFromPayload turns the wire envelope back into an error carrying the same

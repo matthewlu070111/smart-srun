@@ -234,10 +234,39 @@ func (a *Authenticator) authenticate(ctx context.Context, action Action,
 			return outcome
 		}
 	}
+	if action.Request.Kind == KindRelogin {
+		// Relogin explicitly unbinds any existing session on this line before
+		// authenticating again, so a stale or broken BRAS session is replaced.
+		report(PhaseVerify)
+		existing, err := transaction.Online(ctx, prepared.username)
+		if err != nil {
+			return prepared.failed(a, err, domain.AuthUnknown, "")
+		}
+		if existing.Present {
+			report(PhaseLogout)
+			sessionUser := existing.SessionUsername
+			if sessionUser == "" {
+				sessionUser = prepared.account.UserID
+			}
+			cleared, err := transaction.Logout(ctx, sessionUser, existing.ClientIP)
+			if err != nil {
+				return prepared.failed(a, err, existing.State(), existing.Username)
+			}
+			if cleared.State == domain.AuthRejected {
+				return prepared.failed(a,
+					domain.Errorf(domain.CodeConflict,
+						"重新登录前网关拒绝了登出请求：%s", gatewayWords(cleared)),
+					existing.State(), existing.Username)
+			}
+			if err := a.confirmUnchanged(ctx, prepared); err != nil {
+				return prepared.failed(a, err, domain.AuthUnknown, "")
+			}
+		}
+	}
 
 	result, err := a.attemptLogin(ctx, transaction, prepared, report)
 	if err != nil {
-		return prepared.failed(a, err, domain.AuthAuthenticating, "")
+		return prepared.failed(a, err, domain.AuthUnknown, "")
 	}
 
 	if result.AlreadyOnline {
@@ -337,13 +366,13 @@ func (a *Authenticator) settleAlreadyOnline(ctx context.Context,
 		// An explicit request may clear this line's session -- and it clears
 		// the identity the query just returned, not a name somebody passed in.
 		return a.clearAndRetry(ctx, transaction, prepared,
-			identity.SessionUsername, identity.Username, report)
+			identity.SessionUsername, identity.ClientIP, identity.Username, domain.AuthVerifiedOther, report)
 
 	default:
 		// Nobody is online at this address, so the session the gateway is
 		// refusing over is on the one before the lease changed.
 		return a.clearAndRetry(ctx, transaction, prepared,
-			prepared.account.UserID, prepared.username, report)
+			prepared.account.UserID, "", prepared.username, domain.AuthUnknown, report)
 	}
 }
 
@@ -382,12 +411,12 @@ func (a *Authenticator) attemptLogin(ctx context.Context,
 // clearAndRetry unbinds one session and logs in once more.
 func (a *Authenticator) clearAndRetry(ctx context.Context,
 	transaction *auth.Transaction, prepared *attempt,
-	sessionUsername, identity string, report func(Phase)) Outcome {
+	sessionUsername, clientIP, identity string, failState domain.AuthState, report func(Phase)) Outcome {
 
 	report(PhaseLogout)
-	cleared, err := transaction.Logout(ctx, sessionUsername, "")
+	cleared, err := transaction.Logout(ctx, sessionUsername, clientIP)
 	if err != nil {
-		return prepared.failed(a, err, domain.AuthVerifiedOther, identity)
+		return prepared.failed(a, err, failState, identity)
 	}
 	if cleared.State == domain.AuthRejected {
 		// The gateway refused the unbind. Logging in again on the strength of a
@@ -395,12 +424,12 @@ func (a *Authenticator) clearAndRetry(ctx context.Context,
 		return prepared.failed(a,
 			domain.Errorf(domain.CodeConflict,
 				"网关拒绝了清理旧会话的请求：%s", gatewayWords(cleared)),
-			domain.AuthVerifiedOther, identity)
+			failState, identity)
 	}
 
 	result, err := a.attemptLogin(ctx, transaction, prepared, report)
 	if err != nil {
-		return prepared.failed(a, err, domain.AuthAuthenticating, "")
+		return prepared.failed(a, err, domain.AuthUnknown, "")
 	}
 	if result.AlreadyOnline {
 		// Cleared once and the gateway still says the line is taken. Spec 04
@@ -732,17 +761,29 @@ func (p *attempt) failed(a *Authenticator, cause error, state domain.AuthState,
 		code = observed
 	}
 	connectivity := domain.ConnectivityUnknown
-	if state != domain.AuthUnknown {
+	if state != domain.AuthUnknown && state != domain.AuthAuthenticating &&
+		code != domain.CodeTransportFailure && code != domain.CodeDNSFailure &&
+		code != domain.CodeTLSFailure && code != domain.CodeBindingUnavailable &&
+		code != domain.CodeBindingChanged {
 		// The gateway answered something, whatever it was. That is what
 		// PortalReachable means; whether the internet is reachable is a
 		// different question and nothing here has asked it.
 		connectivity = domain.ConnectivityPortalReachable
 	}
+	obs := p.observation(a, state, connectivity, identity)
+	if code == domain.CodeBindingUnavailable || code == domain.CodeBindingChanged {
+		obs.Auth = domain.AuthUnknown
+		obs.Connectivity = domain.ConnectivityUnknown
+		obs.Identity = ""
+		if code == domain.CodeBindingUnavailable {
+			obs.Link = domain.LinkMissing
+		}
+	}
 	return Outcome{
 		State:       StateFailed,
 		Code:        code,
 		Message:     userMessage(cause),
-		Observation: p.observation(a, state, connectivity, identity),
+		Observation: obs,
 	}
 }
 

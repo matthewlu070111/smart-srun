@@ -145,6 +145,11 @@ func ServeConn(ctx context.Context, registry *Registry, stream io.ReadWriter) er
 		}
 		// The request id is unknown when parsing failed, so the reply carries
 		// an empty one. The peer still learns why it was refused.
+		if timed != nil {
+			if deadlineErr := timed.SetWriteDeadline(time.Now().Add(ReadResponseDeadline)); deadlineErr != nil {
+				return deadlineErr
+			}
+		}
 		return WriteResponse(stream, NewFailure("", err))
 	}
 
@@ -155,10 +160,12 @@ func ServeConn(ctx context.Context, registry *Registry, stream io.ReadWriter) er
 	response := registry.Dispatch(ctx, request)
 
 	if timed != nil {
+		writeBy := time.Now().Add(ReadResponseDeadline)
 		if method, declared := Lookup(request.Method); declared && method.Kind == KindRead {
-			if err := timed.SetWriteDeadline(respondBy); err != nil {
-				return err
-			}
+			writeBy = respondBy
+		}
+		if err := timed.SetWriteDeadline(writeBy); err != nil {
+			return err
 		}
 	}
 	return WriteResponse(stream, response)

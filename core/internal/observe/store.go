@@ -140,6 +140,10 @@ type entry struct {
 	// seen records that at least one observation has landed, so a first
 	// observation is never mistaken for a late one.
 	seen bool
+	// lastStarted remembers the newest action started on this account so a
+	// late completion from an older superseded action cannot overwrite the
+	// newer action's terminal note after RunningAction clears.
+	lastStarted string
 }
 
 // Store holds the projection.
@@ -171,7 +175,7 @@ func (s *Store) SetRevision(revision uint64) {
 func (s *Store) ResetConfiguration(revision uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if revision > s.revision {
+	if revision >= s.revision {
 		s.revision = revision
 		s.accounts = map[string]*entry{}
 	}
@@ -258,6 +262,9 @@ func (s *Store) ActionStarted(accountID, actionID string) {
 		return
 	}
 	current.view.RunningAction = actionID
+	if actionID != "" {
+		current.lastStarted = actionID
+	}
 	current.note = nil
 }
 
@@ -274,6 +281,11 @@ func (s *Store) ActionFinished(accountID string, note Note) {
 	defer s.mu.Unlock()
 	current := s.entryFor(accountID)
 	if current.view.RunningAction != "" && current.view.RunningAction != note.ActionID {
+		return
+	}
+	if current.view.RunningAction == "" && current.lastStarted != "" &&
+		note.ActionID != "" && current.lastStarted != note.ActionID &&
+		current.note != nil && current.note.ActionID == current.lastStarted {
 		return
 	}
 	current.view.RunningAction = ""

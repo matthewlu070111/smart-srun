@@ -263,13 +263,17 @@ func (w *deviceWireless) changesFor(ctx context.Context, section string,
 		}
 	}
 
+	iface := strings.TrimSpace(w.settings.Snapshot().STAIface)
+	if iface == "" {
+		iface = uplinkInterface
+	}
 	changes := []wireless.Change{
 		// The section first. Stage orders them anyway, but a plan that reads in
 		// the order it happens is easier to check against the journal.
 		{Key: wireless.Key{Section: section}, Text: openwrt.SectionWifiIface},
 		option("device", plan.Radio),
 		option("mode", "sta"),
-		option("network", uplinkInterface),
+		option("network", iface),
 		option("ssid", plan.SSID),
 		option(openwrt.ManagedMarker, "1"),
 		option("disabled", "0"),

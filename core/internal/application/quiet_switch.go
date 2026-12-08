@@ -38,6 +38,11 @@ func (a *Authenticator) quietSwitch(ctx context.Context, action Action, report f
 				if dest.want.Satisfied(observed) {
 					return Outcome{State: StateSucceeded, Message: "保留当前热点，到上线时间自动返回校园网"}
 				}
+				if observed.Joined() && observed.SSID == dest.want.SSID && !observed.HasIPv4 {
+					// Already on the chosen hotspot SSID without an IPv4 lease:
+					// re-run switchHotspot to repair the lease instead of deferring.
+					return a.switchHotspot(ctx, action, report)
+				}
 				return quietSwitchDeferred("当前热点与所选配置不同，保留当前连接")
 			}
 			return out
@@ -52,7 +57,12 @@ func (a *Authenticator) quietSwitch(ctx context.Context, action Action, report f
 	if err != nil {
 		return failure(err)
 	}
-	if !dest.want.Satisfied(observed) {
+	// Only cancel the scheduled morning return when the radio is actively
+	// associated with a *different* network (another action moved it away).
+	// If the phone hotspot was simply turned off or lost DHCP overnight
+	// (!Joined() or !HasIPv4), still proceed with switchCampus so the managed
+	// hotspot STA is retired and campus connectivity is restored.
+	if observed.Joined() && observed.SSID != dest.want.SSID {
 		return quietSwitchDeferred("连接已由其他操作改变，取消自动回切")
 	}
 	return a.switchCampus(ctx, action, report)

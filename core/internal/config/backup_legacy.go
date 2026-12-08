@@ -130,10 +130,19 @@ func decodeBackupArray(data []byte, target any) error {
 	return decoder.Decode(target)
 }
 
+var legacyAccountAllowed = map[string]bool{
+	"id": true, "label": true, "user_id": true, "password": true,
+	"operator": true, "operator_suffix": true, "access_mode": true,
+	"base_url": true, "ac_id": true, "ssid": true, "radio": true,
+	"encryption": true, "key": true, "ap_selection": true, "bssid": true,
+	"wired_iface": true, "auth_enabled": true, "n": true, "type": true,
+	"enc": true, "info_prefix": true, "double_stack": true,
+	"login_os": true, "login_name": true,
+}
+
 func legacyAccount(item map[string]string) (domain.CampusAccount, error) {
-	allowed := " id label user_id password operator operator_suffix access_mode base_url ac_id ssid radio encryption key ap_selection bssid wired_iface auth_enabled n type enc info_prefix double_stack login_os login_name "
 	for key := range item {
-		if !strings.Contains(allowed, " "+key+" ") {
+		if !legacyAccountAllowed[key] {
 			return domain.CampusAccount{}, invalidBackup()
 		}
 	}

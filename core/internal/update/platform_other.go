@@ -3,11 +3,16 @@
 package update
 
 import (
-	"github.com/matthewlu070111/smart-srun/core/internal/domain"
 	"os"
+	"time"
+
+	"github.com/matthewlu070111/smart-srun/core/internal/domain"
 )
 
 func acquireLock(string) (*os.File, error) {
+	return nil, domain.Errorf(domain.CodeUnsupportedCapability, "更新仅支持 OpenWrt")
+}
+func acquireLockRetry(string, time.Duration) (*os.File, error) {
 	return nil, domain.Errorf(domain.CodeUnsupportedCapability, "更新仅支持 OpenWrt")
 }
 func lockHeld(string) (bool, error) {
