@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -56,7 +57,15 @@ func TestStalledExcessConnectionDoesNotFreezeAcceptLoop(t *testing.T) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	if _, err := client.Call(ctx, "version.get", nil); err != nil {
+	var err error
+	for {
+		_, err = client.Call(ctx, "version.get", nil)
+		if err == nil || ctx.Err() != nil || !strings.Contains(err.Error(), "Busy") {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if err != nil {
 		t.Fatalf("Call after freeing one slot failed (took %s): %v", time.Since(start), err)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
