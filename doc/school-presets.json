@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-11-26",
+  "updated_at": "2026-12-10",
   "source": "https://github.com/matthewlu070111/smart-srun/issues",
   "schools": [
     {
@@ -463,6 +463,28 @@
         "@Lin-afk308"
       ],
       "source_issue": "https://github.com/matthewlu070111/smart-srun/issues/81"
+    },
+    {
+      "id": "bucea",
+      "name": "北京建筑大学",
+      "status": "draft",
+      "description": "适用于 BUCEA 无线网络，账号无需后缀，参数来自插件一键配置（#84）；提交者已确认校园网可用，但尚未通过插件登录验证，暂作草稿。",
+      "defaults": {
+        "base_url": "http://10.1.1.131",
+        "ac_id": "10",
+        "ssid": "BUCEA",
+        "access_mode": "wifi"
+      },
+      "operators": [
+        {
+          "suffix": "",
+          "label": "不加后缀"
+        }
+      ],
+      "contributors": [
+        "@6a4d48aw"
+      ],
+      "source_issue": "https://github.com/matthewlu070111/smart-srun/issues/84"
     }
   ]
 }
