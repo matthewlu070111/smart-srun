@@ -467,8 +467,8 @@
     {
       "id": "bucea",
       "name": "北京建筑大学",
-      "status": "draft",
-      "description": "适用于 BUCEA 无线网络，账号无需后缀，参数来自插件一键配置（#84）；提交者已确认校园网可用，但尚未通过插件登录验证，暂作草稿。",
+      "status": "active",
+      "description": "适用于 BUCEA 无线网络，账号无需后缀，参数来自插件一键配置（#84）；提交者已确认插件登录成功。",
       "defaults": {
         "base_url": "http://10.1.1.131",
         "ac_id": "10",
