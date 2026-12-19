@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-10",
+  "updated_at": "2026-12-19",
   "source": "https://github.com/matthewlu070111/smart-srun/issues",
   "schools": [
     {
@@ -485,6 +485,56 @@
         "@6a4d48aw"
       ],
       "source_issue": "https://github.com/matthewlu070111/smart-srun/issues/84"
+    },
+    {
+      "id": "jhc-jh",
+      "name": "金华职业技术大学（金湖本部）",
+      "status": "active",
+      "description": "适用于金湖本部有线网络，参数来自插件一键配置（#91）；电信（dianxin）已确认插件登录成功且校园网可用。移动、联通、机房、爱心免费网络、办公后缀及无线接入、武义校区尚未验证。",
+      "defaults": {
+        "base_url": "http://10.51.3.40",
+        "ac_id": "2",
+        "access_mode": "wired"
+      },
+      "observed_login_shape": {
+        "n": "200",
+        "type": "1",
+        "enc": "srun_bx1",
+        "info_prefix": "SRBX1",
+        "double_stack": "0",
+        "os": "Windows 10",
+        "name": "Windows"
+      },
+      "operators": [
+        {
+          "suffix": "cmcc",
+          "label": "移动"
+        },
+        {
+          "suffix": "cuc",
+          "label": "联通"
+        },
+        {
+          "suffix": "dianxin",
+          "label": "电信"
+        },
+        {
+          "suffix": "jifang",
+          "label": "机房"
+        },
+        {
+          "suffix": "studentfree",
+          "label": "爱心免费网络"
+        },
+        {
+          "suffix": "teacher",
+          "label": "办公"
+        }
+      ],
+      "contributors": [
+        "@humor2"
+      ],
+      "source_issue": "https://github.com/matthewlu070111/smart-srun/issues/91"
     }
   ]
 }
