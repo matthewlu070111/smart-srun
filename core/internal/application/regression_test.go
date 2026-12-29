@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/matthewlu070111/smart-srun/core/internal/domain"
-	"github.com/matthewlu070111/smart-srun/core/internal/policy"
 	"github.com/matthewlu070111/smart-srun/core/internal/policy/faketime"
 	"github.com/matthewlu070111/smart-srun/core/internal/wifi"
 )
@@ -15,42 +14,71 @@ import (
 // H5 -- A refused submission must not cause nextWake to return now (0ns spin).
 func TestRefusedSubmissionBacksOffNextWakeInsteadOfSpinning(t *testing.T) {
 	settings := maintainWorld()
+	settings.cfg.Checks.IntervalSeconds = 3600
 	clock := faketime.New(time.Date(2026, 3, 5, 10, 0, 0, 0, domain.Beijing))
 	loop, rec := maintainerFor(t, settings, clock)
 	rec.refuse = domain.Errorf(domain.CodeBusy, "更新正在进行")
 
 	now := clock.Now()
-	loop.tick(t.Context(), now)
-	cfg := settings.Snapshot()
-	wake := loop.nextWake(&cfg, policy.EvaluateQuiet(cfg.Quiet, now), now)
-	if wake.IsZero() {
-		t.Fatal("expected a scheduled wakeup")
+	wake := loop.tick(t.Context(), now)
+	if wait := wake.Sub(now); wait <= 0 || wait > 5*time.Second {
+		t.Fatalf("first refused submission retries in %v, want a short delay", wait)
 	}
-	if !wake.After(now) {
-		t.Fatalf("nextWake = %s <= now %s; refused submission would spin at 0ns", wake, now)
+	rec.refuse = nil
+	clock.Advance(wake.Sub(now))
+	loop.tick(t.Context(), clock.Now())
+	if len(rec.submitted) != 1 {
+		t.Fatal("initial maintenance did not resume after a temporary refusal")
+	}
+
+	loop.apply(finished(rec, 0, StateSucceeded), clock.Now())
+	clock.Advance(time.Hour)
+	rec.refuse = domain.Errorf(domain.CodeBusy, "更新正在进行")
+	if wait := loop.tick(t.Context(), clock.Now()).Sub(clock.Now()); wait <= 0 || wait > 5*time.Second {
+		t.Fatalf("refused scheduled submission retries in %v, want a short delay", wait)
 	}
 }
 
 // H6 -- AuthRejected pauses automatic retries until config revision changes or
 // a manual login succeeds.
 func TestAuthRejectedStopsAutomaticRetriesUntilConfigOrManualLogin(t *testing.T) {
+	for _, kind := range []Kind{KindLogin, KindRelogin} {
+		t.Run(string(kind), func(t *testing.T) {
+			testMaintenanceRecovery(t, kind)
+		})
+	}
+}
+
+func testMaintenanceRecovery(t *testing.T, kind Kind) {
 	settings := maintainWorld()
+	settings.cfg.Revision = settings.revision
 	clock := faketime.New(time.Date(2026, 3, 5, 10, 0, 0, 0, domain.Beijing))
 	loop, rec := maintainerFor(t, settings, clock)
+	deliver := func(action Action) {
+		loop.Observe(action)
+		for _, result := range loop.takeResults() {
+			loop.apply(result, clock.Now())
+		}
+	}
 
 	loop.tick(t.Context(), clock.Now())
 	if len(rec.submitted) != 1 {
 		t.Fatalf("submitted = %d, want 1", len(rec.submitted))
 	}
-	loop.apply(Action{
+	deliver(Action{
 		ID:      formatID(1),
 		Request: rec.submitted[0],
 		State:   StateFailed,
 		Code:    domain.CodeAuthRejected,
 		EndedAt: clock.Now(),
-	}, clock.Now())
+	})
 
 	// Even after hours pass, maintenance must not hammer the gateway again.
+	request := Request{Kind: kind, AccountID: "c1", CheckRevision: true, ConfigRevision: settings.revision}
+	deliver(Action{ID: "failed", Request: request, State: StateFailed})
+	stale := request
+	stale.ConfigRevision--
+	deliver(Action{ID: "stale", Request: stale, State: StateSucceeded})
 	clock.Advance(2 * time.Hour)
 	loop.tick(t.Context(), clock.Now())
 	if len(rec.submitted) != 1 {
@@ -58,12 +86,7 @@ func TestAuthRejectedStopsAutomaticRetriesUntilConfigOrManualLogin(t *testing.T)
 	}
 
 	// A manual login succeeding clears the rejected flag and resumes maintenance.
-	loop.apply(Action{
-		ID:      "manual-1",
-		Request: Request{Kind: KindLogin, AccountID: "c1", ConfigRevision: settings.revision},
-		State:   StateSucceeded,
-		EndedAt: clock.Now(),
-	}, clock.Now())
+	deliver(Action{ID: "manual-1", Request: request, State: StateSucceeded})
 	clock.Advance(2 * time.Minute)
 	loop.tick(t.Context(), clock.Now())
 	if len(rec.submitted) != 2 {

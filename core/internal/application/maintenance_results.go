@@ -11,7 +11,8 @@ type maintenanceResult struct {
 // must survive a burst: dropping it leaves inFlight set forever. There can be
 // only one owned action of each kind per account; a newer one means the loop
 // already consumed or invalidated the old one. Configured accounts bound the
-// mailbox (four automatic kinds per account, plus the latest manual switch).
+// mailbox (four automatic kinds and one login success per account, plus the
+// latest manual switch).
 func (m *Maintainer) Observe(action Action) {
 	if !action.State.Terminal() {
 		return
@@ -24,9 +25,14 @@ func (m *Maintainer) Observe(action Action) {
 		if action.State == StateSucceeded {
 			key = "manual-switch"
 		}
-	case KindLogin, KindRelogin, KindLogout:
-		// These can change manual pause intent. Wake the loop without retaining
-		// unrelated per-click history or spending an automatic result's slot.
+	case KindLogin, KindRelogin:
+		// A successful manual login releases an authentication rejection.
+		// Keep it separate from any automatic result still awaiting delivery.
+		if action.State == StateSucceeded {
+			key = "login-success:" + action.Request.AccountID
+		}
+	case KindLogout:
+		// Wake the loop to pick up the manual pause.
 	default:
 		return
 	}
