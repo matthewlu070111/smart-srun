@@ -196,21 +196,15 @@ local function fv(name)
 end
 
 -- 用户自定义预设/运营商存储由守护进程持有（独立 revision + CAS）。
--- 浏览器整份提交，这里只补齐 schema_version/revision 并转交；校验、去重、
--- 上限和与公共目录的冲突检查都在 Go 侧完成，页面不再自己落盘。
+-- 浏览器整份提交。转交前先检查字段和列表是否完整，最终校验和落盘由 Go 负责。
 
 local function sanitize_user_operator(raw)
-    if type(raw) ~= "table" then
+    -- 空字符串明确表示无后缀，不能用它替代缺失或类型错误的字段。
+    if type(raw) ~= "table" or type(raw.suffix) ~= "string" or
+       type(raw.label) ~= "string" or util.trim(raw.label) == "" then
         return nil
     end
-    local item = {
-        suffix = tostring(raw.suffix or ""),
-        label = tostring(raw.label or ""),
-    }
-    if item.suffix == "" and item.label == "" then
-        return nil
-    end
-    return item
+    return { suffix = raw.suffix, label = raw.label }
 end
 
 -- 预设是整份替换。任何一项无效都应拒绝保存，避免把遗漏当成删除。
@@ -228,11 +222,11 @@ local function sanitize_user_list(raw, sanitize)
 end
 
 local function sanitize_user_preset(raw)
-    if type(raw) ~= "table" then
+    if type(raw) ~= "table" or type(raw.name) ~= "string" or type(raw.short_name) ~= "string" then
         return nil
     end
-    local name = util.trim(tostring(raw.name or ""))
-    local short_name = util.trim(tostring(raw.short_name or ""))
+    local name = util.trim(raw.name)
+    local short_name = util.trim(raw.short_name)
     if name == "" or not short_name:match("^custom%-[%w_%-]+$") then
         return nil
     end
