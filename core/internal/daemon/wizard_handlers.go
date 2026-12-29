@@ -98,7 +98,8 @@ func (m *wifiWizard) cancel(ctx context.Context, job, owner string) (WifiSetupVi
 		m.mu.Unlock()
 		return WifiSetupView{}, domain.Errorf(domain.CodeNotFound, "没有当前会话的无线任务")
 	}
-	if m.active != job || entry.view.State == "cancelling" {
+	retryAfter := entry.retryCancelAfter
+	if m.active != job || (entry.view.State == "cancelling" && retryAfter == "") {
 		view := entry.view
 		m.mu.Unlock()
 		return view, nil
@@ -108,6 +109,7 @@ func (m *wifiWizard) cancel(ctx context.Context, job, owner string) (WifiSetupVi
 		return WifiSetupView{}, domain.Errorf(domain.CodeBusy, "账号正在保存，请稍后重试")
 	}
 	entry.cancelRequested = true
+	entry.retryCancelAfter = ""
 	actionID, state := entry.actionID, entry.view.State
 	if state == "ready" || state == "connected" {
 		entry.view.State = "cancelling"
@@ -122,11 +124,18 @@ func (m *wifiWizard) cancel(ctx context.Context, job, owner string) (WifiSetupVi
 		}
 		return view, nil
 	}
-	_, err := m.daemon.actions.Submit(ctx, application.Request{Kind: application.KindWifiSetupCancel, SetupJob: job, Owner: owner, IdempotencyKey: "wifi-cancel:" + job})
+	key := "wifi-cancel:" + job
+	if retryAfter != "" {
+		key += ":" + retryAfter // the previous key still identifies the expired action
+	}
+	_, err := m.daemon.actions.Submit(ctx, application.Request{Kind: application.KindWifiSetupCancel, SetupJob: job, Owner: owner, IdempotencyKey: key})
 	if err != nil {
 		m.mu.Lock()
-		entry.view.State = state
-		entry.cancelRequested = false
+		if entry.view.State == "cancelling" && entry.retryCancelAfter == "" {
+			entry.view.State = state
+			entry.cancelRequested = retryAfter != ""
+			entry.retryCancelAfter = retryAfter
+		}
 		m.mu.Unlock()
 		return WifiSetupView{}, err
 	}

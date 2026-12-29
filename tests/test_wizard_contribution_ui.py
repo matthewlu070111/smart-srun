@@ -34,7 +34,7 @@ function setup() {
     acId:'7',baseUrl:'https://url-user:url-password@portal.example.test/login?token=secret-token#session',
     userId:'private-account',password:'private-password',wifiKey:'private-wifi-password',
     current_ip:'192.0.2.199',bssid:'02:00:00:00:00:99',selectedSuffix:'realm.example',
-    wifiJob:'private-job',passwordVerified:true,
+    wifiJob:'private-job',wifiState:'ready',passwordVerified:true,
     portalOps:[{suffix:'realm.example',label:'Student'},{suffix:'',label:'Guest'},
       {suffix:'realm.example',label:'Duplicate'},{suffix:'??',label:'Unknown'}],
     ops:[{suffix:'realm.example',label:'Student'},{suffix:'',label:'Guest'}]});

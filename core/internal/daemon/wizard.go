@@ -27,16 +27,17 @@ type WifiSetupView struct {
 }
 
 type wifiJob struct {
-	view            WifiSetupView
-	owner           string
-	digest          [32]byte
-	revision        uint64
-	actionID        string
-	cancelRequested bool
-	connection      wizardConnection
-	group           *wireless.Group
-	savedID         string
-	saveDigest      [32]byte
+	view             WifiSetupView
+	owner            string
+	digest           [32]byte
+	revision         uint64
+	actionID         string
+	cancelRequested  bool
+	retryCancelAfter string // ID of a rollback that ended before dispatch
+	connection       wizardConnection
+	group            *wireless.Group
+	savedID          string
+	saveDigest       [32]byte
 }
 
 // The coordinator drains all workers before start/undo; the lease remains while
@@ -149,12 +150,21 @@ func (m *wifiWizard) publish(job, state, message string, release bool) {
 }
 
 func (m *wifiWizard) observe(action application.Action) {
-	if m == nil || action.Request.Kind != application.KindWifiSetupStart || !action.State.Terminal() {
+	if m == nil || !action.Request.Kind.WifiSetup() || !action.State.Terminal() {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	entry := m.jobs[action.Request.SetupJob]
+	if action.Request.Kind == application.KindWifiSetupCancel {
+		// A long discovery can outlast the queue deadline. Keep the wizard
+		// reserved and let runExpiry resubmit outside the coordinator loop.
+		// Once dispatched, undoLocked owns the result, including recovery errors.
+		if entry != nil && entry.view.State == "cancelling" && action.Sequence == 0 && action.State != application.StateSucceeded {
+			entry.retryCancelAfter = action.ID
+		}
+		return
+	}
 	if entry != nil && entry.view.State == "starting" {
 		entry.view.State, entry.view.Message, entry.view.OK = "failed", action.Message, false
 		if action.State == application.StateCancelled || action.State == application.StateInterrupted {
@@ -339,8 +349,11 @@ func (m *wifiWizard) runExpiry(ctx context.Context) {
 		m.mu.Lock()
 		entry := m.jobs[m.active]
 		var job, owner string
-		if entry != nil && (entry.view.State == "ready" || entry.view.State == "connected") && m.daemon.clock.Now().Unix() >= entry.view.ExpiresAt {
-			job, owner = entry.view.Job, entry.owner
+		if entry != nil {
+			waiting := entry.view.State == "ready" || entry.view.State == "connected"
+			if entry.retryCancelAfter != "" || (waiting && m.daemon.clock.Now().Unix() >= entry.view.ExpiresAt) {
+				job, owner = entry.view.Job, entry.owner
+			}
 		}
 		m.mu.Unlock()
 		if job != "" {

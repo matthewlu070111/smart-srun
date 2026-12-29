@@ -3,14 +3,17 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/matthewlu070111/smart-srun/core/internal/application"
 	"github.com/matthewlu070111/smart-srun/core/internal/config"
 	"github.com/matthewlu070111/smart-srun/core/internal/domain"
 	"github.com/matthewlu070111/smart-srun/core/internal/policy"
+	"github.com/matthewlu070111/smart-srun/core/internal/portal"
 	"github.com/matthewlu070111/smart-srun/core/internal/wireless"
 )
 
@@ -197,6 +200,69 @@ func TestWifiWizardExpiresWithoutBrowserPolling(t *testing.T) {
 	defer f.store.mu.Unlock()
 	if len(f.store.values) != 0 {
 		t.Fatal("expired job left UCI changes")
+	}
+}
+
+func TestWifiWizardRetriesRollbackWhenCancelExpiresBehindProbe(t *testing.T) {
+	f := wizardFixture(t)
+	f.radio.clock = f.clock
+	f.store.onStage = func() { f.device.answer(statusWithStation, "ubus", "call", "network.wireless", "status") }
+	entered, release := make(chan struct{}), make(chan struct{})
+	r := start(t, func(o *Options) {
+		o.Runner, o.wizardDevice, o.Clock = switchRunner{}, f.radio, f.clock
+		o.OpenProbe = func(ctx context.Context, _ string) (portal.Fetcher, func(), error) {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, nil, domain.Errorf(domain.CodeTransportFailure, "probe stopped")
+		}
+	})
+	job := wifiJobParams{Job: wizardJobID, Session: "browser"}
+	r.call("setup_wifi.start", WifiSetupParams{Job: job.Job, Session: job.Session, SSID: "jxnu_stu", Encryption: "none"})
+	ready := awaitWifi(t, r, "ready")
+	r.call("detect.acid", DetectACIDParams{Session: job.Session, IdempotencyKey: "slow-probe",
+		AccessMode: "wifi", Iface: ready.Iface, SSID: "jxnu_stu", BaseURL: "http://portal.invalid"})
+	select {
+	case <-entered:
+	case <-time.After(patience):
+		t.Fatal("probe did not start")
+	}
+	r.call("setup_wifi.cancel", job)
+	f.clock.Advance(application.QueueWait + time.Second)
+	deadline := time.After(patience)
+	for {
+		select {
+		case action := <-r.actions:
+			if action.Request.Kind != application.KindWifiSetupCancel || !action.State.Terminal() {
+				continue
+			}
+			if action.Code != domain.CodeDeadlineExceeded {
+				t.Fatalf("cancel did not expire in queue: %+v", action)
+			}
+		case <-deadline:
+			t.Fatal("rollback never timed out in queue")
+		}
+		break
+	}
+	close(release)
+	// The expiry loop and coordinator can wake in either order. Drive the
+	// next expiry tick until it submits a fresh rollback without a browser.
+	waitFor(t, func() bool {
+		f.clock.Advance(time.Second)
+		select {
+		case action := <-r.actions:
+			return action.Request.Kind == application.KindWifiSetupCancel && action.State == application.StateQueued
+		default:
+			return false
+		}
+	})
+	awaitWifi(t, r, "cancelled")
+	f.store.mu.Lock()
+	defer f.store.mu.Unlock()
+	if len(f.store.values) != 0 {
+		t.Fatal("queued cancellation left temporary wireless changes")
 	}
 }
 

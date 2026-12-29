@@ -30,6 +30,7 @@ function fixture(revision = '17') {
       body: {contains() { return true; }, classList: {contains() { return true; }}}
     },
     XMLHttpRequest: XHR, FormData, location: {reload() { reloads++; }},
+    setTimeout(fn) { timers.push(fn); return timers.length; }, clearTimeout() {},
     alert(message) { alerts.push(message); }, confirm() { return true; },
     E(tag, attrs, text) { return {style: {}, textContent: text || '', appendChild() {}, addEventListener() {}}; }
   };
@@ -188,6 +189,64 @@ check('action feedback waits for both pending reads and stops polling after comp
   f.reply('{"action_id":"action-1","action_result":"ok"}');
   f.requests[2].onerror(); tick();
   assert.strictEqual(f.requests.length, 4, 'terminal feedback must never start new reads');
+});
+
+function wifiFixture(state) {
+  const f = fixture();
+  const c = f.context;
+  c.wizReset();
+  c.wizRender = () => {};
+  c.wizNormalizeAddress = () => true;
+  c.wizDetectEnvironment = () => {};
+  Object.assign(c.wiz, {step: 4, root: {querySelector() { return null; }}, accessMode: 'wifi',
+    ssid: 'Campus', wifiJob: 'job1', wifiState: state, userId: 'student', password: 'synthetic',
+    selectedSuffix: '', opConfirmed: true, passwordVerified: true});
+  return f;
+}
+
+check('an expired wireless wizard cannot fall back to an ordinary account save', () => {
+  for (const state of ['ready', 'connected']) {
+    const f = wifiFixture(state);
+    const c = f.context;
+    c.wizPollWifi();
+    f.reply(JSON.stringify({ok: true, state, iface: 'wwan'}));
+    assert.strictEqual(f.timers.length, 1, state + ' must be watched');
+    f.timers.shift()();
+    f.reply('{"ok":false,"state":"missing","code":"ServiceStopped"}');
+    assert.strictEqual(c.wiz.wifiJob, 'job1', 'temporary RPC failure must not release the job');
+    f.timers.shift()();
+    f.reply('{"ok":true,"state":"cancelled"}');
+    assert.strictEqual(c.wiz.wifiJob, '');
+    assert.strictEqual(c.wiz.step, 0);
+    assert.strictEqual(c.wiz.passwordVerified, false);
+    assert.strictEqual(c.wiz.password, 'synthetic');
+    c.wizSave();
+    assert(!f.requests.some(r => r.url.endsWith('/enqueue')), 'expired wizard created a new account');
+  }
+});
+
+check('wireless saves require a settled job and pass it to the daemon', () => {
+  for (const state of ['starting', 'connecting', 'cancelling', 'failed', 'ready', 'connected']) {
+    const f = wifiFixture(state);
+    f.context.wizSave();
+    if (state === 'ready' || state === 'connected') {
+      assert.strictEqual(new URLSearchParams(f.requests[0].body).get('setup_job'), 'job1');
+    } else {
+      assert.strictEqual(f.requests.length, 0, state);
+    }
+  }
+});
+
+check('changing Wi-Fi surfaces a failed rollback and keeps a pending cancellation until confirmed', () => {
+  const f = wifiFixture('ready');
+  f.context.wizChangeWifi();
+  f.reply('{"ok":true,"state":"cancelling"}');
+  f.reply('{"ok":false,"state":"missing","code":"ServiceStopped"}');
+  assert.strictEqual(f.context.wiz.wifiJob, 'job1');
+  f.timers.shift()();
+  f.reply('{"ok":false,"state":"failed","message":"recovery required"}');
+  assert.strictEqual(f.context.wiz.error, 'recovery required');
+  assert.strictEqual(f.context.wiz.wifiJob, '');
 });
 
 assert.deepStrictEqual(failures, []);
