@@ -693,13 +693,16 @@
   var USER_PRESETS_SET_URL = '/cgi-bin/luci/admin/services/smart_srun/user_presets_set';
   var userPresetStore = { presets: [], operators: [], revision: null };
 
+  function validPresetRevision(value) {
+    return typeof value === 'number' && value >= 0 && value <= 9007199254740991 && Math.floor(value) === value;
+  }
+
   function normalizeUserStore(raw) {
     var store = { presets: [], operators: [], revision: null };
-    if (raw && raw.presets && raw.presets.length) store.presets = raw.presets;
-    if (raw && raw.operators && raw.operators.length) store.operators = raw.operators;
-    if (raw && typeof raw.revision === 'number' && isFinite(raw.revision) && raw.revision >= 0) {
-      store.revision = Math.floor(raw.revision);
-    }
+    if (!raw || !Array.isArray(raw.presets) || !Array.isArray(raw.operators)) return store;
+    store.presets = raw.presets;
+    store.operators = raw.operators;
+    if (validPresetRevision(raw.revision)) store.revision = raw.revision;
     return store;
   }
 
@@ -708,11 +711,14 @@
   }
 
   function pushUserPresetStore(callback) {
+    var revision = userPresetStore.revision;
+    if (!validPresetRevision(revision)) {
+      if (callback) callback(new Error('用户预设读取不完整，请刷新页面后重试。'));
+      return;
+    }
     var fd = new FormData();
     fd.append('token', requestToken());
-    if (typeof userPresetStore.revision === 'number' && isFinite(userPresetStore.revision) && userPresetStore.revision >= 0) {
-      fd.append('expected_revision', String(Math.floor(userPresetStore.revision)));
-    }
+    fd.append('expected_revision', String(revision));
     fd.append('data', JSON.stringify({
       presets: userPresetStore.presets || [],
       operators: userPresetStore.operators || []
@@ -722,15 +728,13 @@
     xhr.onload = function() {
       var data = {};
       try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
-      if (xhr.status === 200 && data.ok) {
-        if (typeof data.revision === 'number' && isFinite(data.revision) && data.revision >= 0) {
-          userPresetStore.revision = Math.floor(data.revision);
-        } else if (typeof userPresetStore.revision === 'number') {
-          userPresetStore.revision += 1;
-        }
+      if (xhr.status === 200 && data && data.ok === true &&
+          validPresetRevision(data.revision) && data.revision === revision + 1) {
+        userPresetStore.revision = data.revision;
         if (callback) callback(null);
       } else {
-        if (callback) callback(new Error((data && data.message) ? data.message : ('HTTP ' + xhr.status)));
+        if (callback) callback(new Error((data && data.message) ||
+          (xhr.status === 200 ? '无法确认用户预设版本，请刷新页面后检查。' : 'HTTP ' + xhr.status)));
       }
     };
     xhr.onerror = function() {

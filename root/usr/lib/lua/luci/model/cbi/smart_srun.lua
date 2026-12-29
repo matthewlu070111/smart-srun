@@ -863,13 +863,14 @@ function tables_html.cfgvalue()
     local campus_json = jsonc.stringify(campus) or "[]"
     local hotspot_json = jsonc.stringify(hotspots) or "[]"
     local school_presets_json = jsonc.stringify(school_presets or {}) or "[]"
-    -- 用户自定义预设/运营商由守护进程持有；读不到时按空存储渲染，
-    -- 页面不会拿一份空表去覆盖对方的文件（保存另有 CAS 把关）。
+    -- 读不到完整预设时不提供可写版本号，避免把空表当成首次保存。
     local user_presets_raw = "{}"
     local user_presets = rpc.call("user_presets.get", nil)
     if type(user_presets) == "table" and type(user_presets.document) == "table" then
-        user_presets.document.revision = tonumber(user_presets.revision) or tonumber(user_presets.document.revision) or 0
-        user_presets_raw = jsonc.stringify(user_presets.document) or "{}"
+        local revision = bridge.config_revision(user_presets.revision)
+        if revision and revision == bridge.config_revision(user_presets.document.revision) then
+            user_presets_raw = jsonc.stringify(user_presets.document) or "{}"
+        end
     end
 
     return [[

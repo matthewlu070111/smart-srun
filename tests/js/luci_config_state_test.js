@@ -90,6 +90,39 @@ check('missing or invalid page revisions block every configuration mutation', ()
   }
 });
 
+check('unreadable or incomplete user presets cannot replace the stored lists', () => {
+  for (const raw of [null, {}, {presets: [], revision: 2}, {operators: [], revision: 2},
+    ...[undefined, '2', -1, 1.5, 9007199254740992].map(revision => ({presets: [], operators: [], revision}))]) {
+    const f = fixture();
+    f.nodes['smart-user-preset-data'] = {value: JSON.stringify(raw)};
+    f.context.initUserPresetStore();
+    f.context.saveCustomOperators([{suffix: '', label: 'local'}]);
+    assert.strictEqual(f.requests.length, 0, JSON.stringify(raw));
+    assert(f.alerts.length, 'the user must know the change was not saved');
+  }
+});
+
+check('user preset saves carry their own revision and only advance on confirmed writes', () => {
+  const f = fixture();
+  const presets = [{short_name: 'custom-1', name: 'Campus'}];
+  f.nodes['smart-user-preset-data'] = {value: JSON.stringify({revision: 0, presets, operators: []})};
+  f.context.initUserPresetStore();
+  function save(revision, response) {
+    f.context.saveCustomOperators([{suffix: '', label: 'local'}]);
+    const fields = f.requests.at(-1).body.fields;
+    assert.strictEqual(fields.expected_revision, revision);
+    assert.deepStrictEqual(JSON.parse(fields.data).presets, presets);
+    f.reply(response);
+  }
+  save('0', '{"ok":true,"revision":1}');
+  assert.strictEqual(f.alerts.length, 0);
+  save('1', '{"ok":false,"message":"conflict"}');
+  save('1', '{"ok":true}');
+  save('1', '{"ok":true,"revision":99}');
+  save('1', 'null');
+  assert.strictEqual(f.alerts.length, 4);
+});
+
 check('only explicit success closes an editor or refreshes a mutation page', () => {
   for (const response of ['', '{invalid', '{}', 'null', '[]', '{"ok":false}', '{"ok":1}', '{"ok":"true"}']) {
     for (const [name, mutate] of mutations) {

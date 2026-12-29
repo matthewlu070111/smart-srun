@@ -71,4 +71,34 @@ for _, case in ipairs(cases) do
     end
 end
 
+-- A failed initial read must never turn a subsequent whole-document save
+-- into an overwrite using a newly fetched revision.
+h.responses["user_presets.get"] = { revision = 8 }
+h.responses["user_presets.set"] = { revision = 9 }
+h.parsed = { full = { presets = {}, operators = {} }, partial = { operators = {} } }
+for _, revision in ipairs({false, "", "1.5", "9007199254740992"}) do
+    h.reset()
+    h.form = { data = "full", expected_revision = revision or nil }
+    h.controller.action_user_presets_set()
+    assert(h.output.ok == false and #h.calls == 0, "missing or invalid preset revision reached RPC")
+end
+h.reset()
+h.parsed.invalid = {presets = {{name = "bad id"}}, operators = {}}
+h.parsed.map = {presets = {}, operators = {label = "bad list"}}
+local ops = {}
+for i = 1, 51 do ops[i] = {suffix = "", label = "operator " .. i} end
+h.parsed.oversized = {presets = {{name = "test", short_name = "custom-1", operators = ops}}, operators = {}}
+for _, data in ipairs({"partial", "invalid", "map", "oversized"}) do
+    h.form = {data = data, expected_revision = "8"}
+    h.controller.action_user_presets_set()
+    assert(h.output.ok == false and #h.calls == 0, data .. " preset data cleared a list")
+end
+h.form.data = "full"
+h.controller.action_user_presets_set()
+assert(h.output.ok == true and h.output.revision == 9 and #h.calls == 1)
+assert(h.last_call("user_presets.set").params.expected_revision == 8)
+h.responses["user_presets.set"] = {}
+h.controller.action_user_presets_set()
+assert(h.output.ok == false, "missing revision was reported as a successful preset save")
+
 print("controller config revision probe: ok")
