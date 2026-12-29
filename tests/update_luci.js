@@ -58,6 +58,43 @@ assert.strictEqual(pending.requests[1], '/status?job_id=job%2F1');
 assert.strictEqual(pending.message.textContent, '');
 assert.strictEqual(pending.click(), false);
 
+const installCode = section('  function formatUpdateStatus(', '  function initVersionNotice()');
+function install(responses) {
+  const timers = [];
+  let output, submit;
+  const context = {
+    UPDATE_STATUS_URL: '/status', RELEASES_PAGE_URL: '/releases',
+    L: {showModal(title, children) { output = children[0]; }},
+    document: {createTextNode() {}}, confirm() { return true; },
+    E(tag, attrs, text) {
+      if (text === '自动更新') submit = attrs.click;
+      return {appendChild() {}, textContent: text};
+    },
+    startUpdate(plan, callback) { callback(null, {running: true, job_id: 'job1'}); },
+    fetchJson(url, callback) {
+      assert.strictEqual(url, '/status', 'installation must stay observable when the daemon stops');
+      assert(responses.length, 'unexpected status request');
+      callback(null, responses.shift());
+    },
+    setTimeout(fn) { timers.push(fn); }
+  };
+  vm.runInNewContext(installCode + '\nopenUpdateModal({plan_id:"plan"});', context);
+  submit();
+  return {output, timers};
+}
+const resumed = install([{ok: false, message: 'helper unavailable'},
+  {running: true, job_id: 'job1', message: 'installing'},
+  {running: false, ok: false, job_id: 'job1', message: 'recovery required'}]);
+assert.strictEqual(resumed.timers.length, 1, 'a temporary helper failure must retry');
+resumed.timers.shift()();
+assert(resumed.output.textContent.includes('installing'));
+resumed.timers.shift()();
+assert(resumed.output.textContent.includes('recovery required'));
+assert.strictEqual(resumed.timers.length, 0);
+const changed = install([{running: false, ok: true, job_id: 'job2', message: 'unrelated success'}]);
+assert(!changed.output.textContent.includes('unrelated success'));
+assert.strictEqual(changed.timers.length, 0);
+
 const requestCode = section('  function fetchJson(', '  function initConfigBackup(');
 for (const method of ['fetchJson', 'startUpdate']) {
   for (const outcome of ['timeout', 'error', 'success', 'http', 'json']) {

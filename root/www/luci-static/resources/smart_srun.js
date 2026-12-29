@@ -234,23 +234,26 @@
     return lines.join('\n');
   }
 
-  function pollUpdateStatus(outputNode, errorStreak) {
+  function pollUpdateStatus(outputNode, jobId, errorStreak) {
     errorStreak = errorStreak || 0;
     fetchJson(UPDATE_STATUS_URL, function(err, data) {
-      if (err || !data) {
-        // 更新末尾会重启 uwsgi，期间状态接口短暂不可用属正常现象，
-        // 容忍几次失败后再放弃，避免误报“读取更新状态失败”。
+      if (err || !data || typeof data.running !== 'boolean' || !data.job_id) {
+        // 替换程序期间，状态助手可能暂时无法提供任务快照。
         if (errorStreak >= 5) {
-          outputNode.textContent = '读取更新状态失败';
+          outputNode.textContent = '读取更新状态失败，请稍后检查更新结果。';
           return;
         }
         outputNode.textContent = '更新进行中，正在等待服务恢复…';
-        setTimeout(function() { pollUpdateStatus(outputNode, errorStreak + 1); }, 2000);
+        setTimeout(function() { pollUpdateStatus(outputNode, jobId, errorStreak + 1); }, 2000);
+        return;
+      }
+      if (data.job_id !== jobId) {
+        outputNode.textContent = '更新任务已变化，无法确认本次更新结果。';
         return;
       }
       outputNode.textContent = formatUpdateStatus(data);
       if (data.running) {
-        setTimeout(function() { pollUpdateStatus(outputNode, 0); }, 2000);
+        setTimeout(function() { pollUpdateStatus(outputNode, jobId, 0); }, 2000);
       }
     });
   }
@@ -288,7 +291,8 @@
           }
           output.textContent = formatUpdateStatus(data);
           if (!data.running) { updateBtn.disabled = false; return; }
-          pollUpdateStatus(output);
+          if (!data.job_id) { output.textContent = '缺少更新任务编号，请稍后检查更新结果。'; return; }
+          pollUpdateStatus(output, data.job_id);
         });
       }
     }, '自动更新');

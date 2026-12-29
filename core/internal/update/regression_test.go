@@ -63,6 +63,40 @@ func TestReadStatusPreservesTerminalFailureAfterTenSeconds(t *testing.T) {
 	}
 }
 
+func TestSuccessSnapshotDoesNotOutrunTheUpdateJournal(t *testing.T) {
+	w, task, _, _, _ := workerFixture(t, "bundle", true)
+	task.CreatedAt = time.Now().UTC().Add(-time.Minute)
+	task.Phase = "verifying"
+	if err := writeState(w.Paths.Journal(), task); err != nil {
+		t.Fatal(err)
+	}
+	// finish writes the snapshot before the recovery receipt and journal removal.
+	done := taskStatus(task, "completed", "更新完成")
+	done.Running, done.OK = false, true
+	if err := writeState(w.Paths.Status(), done); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := acquireLock(w.Paths.WorkerLock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := ReadStatus(w.Paths)
+	lock.Close()
+	if err != nil || !status.Running || status.OK || status.Phase != "verifying" {
+		t.Errorf("reported success while still finalizing: %+v %v", status, err)
+	}
+	status, err = ReadStatus(w.Paths)
+	if err != nil || status.Running || status.OK || status.Code != domain.CodeRecoveryRequired {
+		t.Errorf("lost interrupted finalization: %+v %v", status, err)
+	}
+	if err := os.Remove(w.Paths.Journal()); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := ReadStatus(w.Paths); err != nil || status.Running || !status.OK || status.Phase != "completed" {
+		t.Errorf("completed task was not readable after journal removal: %+v %v", status, err)
+	}
+}
+
 // H16 -- Concurrent ReadStatus probes use LOCK_SH and must never report false
 // WorkerActive to one another or block a starting Worker.
 func TestConcurrentLockHeldProbesDoNotContend(t *testing.T) {

@@ -216,6 +216,9 @@ func Guard(paths Paths) error {
 }
 
 func ReadStatus(paths Paths) (Status, error) {
+	// Check the worker before reading the journal so that a worker finishing
+	// between reads cannot look like a crash when it releases its lock.
+	held, lockErr := lockHeld(paths.WorkerLock())
 	var status Status
 	err := readState(paths.Status(), &status)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -232,12 +235,15 @@ func ReadStatus(paths Paths) (Status, error) {
 		return Status{}, storageError(nil)
 	}
 	if taskErr == nil {
+		if lockErr != nil {
+			return Status{}, lockErr
+		}
 		if status.JobID != task.JobID {
 			status = taskStatus(task, "queued", "更新任务已提交")
-		}
-		held, err := lockHeld(paths.WorkerLock())
-		if err != nil {
-			return Status{}, err
+		} else if status.OK && !status.Running {
+			// finish stages the success snapshot before writing the receipt
+			// and removing the journal. Until then Guard still blocks changes.
+			status = taskStatus(task, task.Phase, "正在完成更新记录")
 		}
 		if status.Running && !held && time.Since(task.CreatedAt) > 10*time.Second {
 			status.Running, status.OK, status.Phase, status.Code = false, false, "recovery_required", domain.CodeRecoveryRequired
