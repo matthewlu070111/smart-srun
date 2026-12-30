@@ -234,23 +234,26 @@
     return lines.join('\n');
   }
 
-  function pollUpdateStatus(outputNode, errorStreak) {
+  function pollUpdateStatus(outputNode, jobId, errorStreak) {
     errorStreak = errorStreak || 0;
     fetchJson(UPDATE_STATUS_URL, function(err, data) {
-      if (err || !data) {
-        // 更新末尾会重启 uwsgi，期间状态接口短暂不可用属正常现象，
-        // 容忍几次失败后再放弃，避免误报“读取更新状态失败”。
+      if (err || !data || typeof data.running !== 'boolean' || !data.job_id) {
+        // 替换程序期间，状态助手可能暂时无法提供任务快照。
         if (errorStreak >= 5) {
-          outputNode.textContent = '读取更新状态失败';
+          outputNode.textContent = '读取更新状态失败，请稍后检查更新结果。';
           return;
         }
         outputNode.textContent = '更新进行中，正在等待服务恢复…';
-        setTimeout(function() { pollUpdateStatus(outputNode, errorStreak + 1); }, 2000);
+        setTimeout(function() { pollUpdateStatus(outputNode, jobId, errorStreak + 1); }, 2000);
+        return;
+      }
+      if (data.job_id !== jobId) {
+        outputNode.textContent = '更新任务已变化，无法确认本次更新结果。';
         return;
       }
       outputNode.textContent = formatUpdateStatus(data);
       if (data.running) {
-        setTimeout(function() { pollUpdateStatus(outputNode, 0); }, 2000);
+        setTimeout(function() { pollUpdateStatus(outputNode, jobId, 0); }, 2000);
       }
     });
   }
@@ -288,7 +291,8 @@
           }
           output.textContent = formatUpdateStatus(data);
           if (!data.running) { updateBtn.disabled = false; return; }
-          pollUpdateStatus(output);
+          if (!data.job_id) { output.textContent = '缺少更新任务编号，请稍后检查更新结果。'; return; }
+          pollUpdateStatus(output, data.job_id);
         });
       }
     }, '自动更新');
@@ -693,13 +697,16 @@
   var USER_PRESETS_SET_URL = '/cgi-bin/luci/admin/services/smart_srun/user_presets_set';
   var userPresetStore = { presets: [], operators: [], revision: null };
 
+  function validPresetRevision(value) {
+    return typeof value === 'number' && value >= 0 && value <= 9007199254740991 && Math.floor(value) === value;
+  }
+
   function normalizeUserStore(raw) {
     var store = { presets: [], operators: [], revision: null };
-    if (raw && raw.presets && raw.presets.length) store.presets = raw.presets;
-    if (raw && raw.operators && raw.operators.length) store.operators = raw.operators;
-    if (raw && typeof raw.revision === 'number' && isFinite(raw.revision) && raw.revision >= 0) {
-      store.revision = Math.floor(raw.revision);
-    }
+    if (!raw || !Array.isArray(raw.presets) || !Array.isArray(raw.operators)) return store;
+    store.presets = raw.presets;
+    store.operators = raw.operators;
+    if (validPresetRevision(raw.revision)) store.revision = raw.revision;
     return store;
   }
 
@@ -708,11 +715,14 @@
   }
 
   function pushUserPresetStore(callback) {
+    var revision = userPresetStore.revision;
+    if (!validPresetRevision(revision)) {
+      if (callback) callback(new Error('用户预设读取不完整，请刷新页面后重试。'));
+      return;
+    }
     var fd = new FormData();
     fd.append('token', requestToken());
-    if (typeof userPresetStore.revision === 'number' && isFinite(userPresetStore.revision) && userPresetStore.revision >= 0) {
-      fd.append('expected_revision', String(Math.floor(userPresetStore.revision)));
-    }
+    fd.append('expected_revision', String(revision));
     fd.append('data', JSON.stringify({
       presets: userPresetStore.presets || [],
       operators: userPresetStore.operators || []
@@ -722,15 +732,13 @@
     xhr.onload = function() {
       var data = {};
       try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
-      if (xhr.status === 200 && data.ok) {
-        if (typeof data.revision === 'number' && isFinite(data.revision) && data.revision >= 0) {
-          userPresetStore.revision = Math.floor(data.revision);
-        } else if (typeof userPresetStore.revision === 'number') {
-          userPresetStore.revision += 1;
-        }
+      if (xhr.status === 200 && data && data.ok === true &&
+          validPresetRevision(data.revision) && data.revision === revision + 1) {
+        userPresetStore.revision = data.revision;
         if (callback) callback(null);
       } else {
-        if (callback) callback(new Error((data && data.message) ? data.message : ('HTTP ' + xhr.status)));
+        if (callback) callback(new Error((data && data.message) ||
+          (xhr.status === 200 ? '无法确认用户预设版本，请刷新页面后检查。' : 'HTTP ' + xhr.status)));
       }
     };
     xhr.onerror = function() {
@@ -2252,24 +2260,43 @@
     });
   }
 
+  function wifiReady(owner) {
+    return owner.wifiJob && (owner.wifiState === 'ready' || owner.wifiState === 'connected');
+  }
+
+  function wifiEnded(data) {
+    return data.state === 'failed' || data.state === 'cancelled' || data.state === 'done' ||
+      (data.state === 'missing' && data.code === 'NotFound');
+  }
+
+  function forgetWizardWifi() {
+    wiz.wifiJob = ''; wiz.wifiState = ''; wiz.wifiMessage = ''; wiz.env = null;
+    wiz.wifiIface = ''; wiz.wifiRadio = ''; wiz.step = 0;
+    wizInvalidate();
+  }
+
   function wizPollWifi() {
     var owner = wiz;
     if (!owner || !owner.wifiJob) return;
     owner.busy = 'wifi';
     wizPost('setup_wifi', {action: 'status', job: owner.wifiJob}, function(err, data) {
       if (wiz !== owner) return;
+      if (!err && wifiEnded(data) && !(data.state === 'missing' && owner.wifiState === 'starting')) {
+        forgetWizardWifi();
+        wizError(data.message || '无线连接未完成，请重新连接。'); return;
+      }
       if (err || data.state === 'missing') {
         if (Date.now() > owner.wifiDeadline) { wizError('暂时无法联系路由器。请恢复连接后重新打开向导；临时网络会在配置超时后恢复。'); return; }
         owner.wifiMessage = '等待路由器连接恢复…';
       } else {
         owner.wifiState = data.state || 'failed'; owner.wifiMessage = data.message || '';
-        if (data.state === 'ready' || data.state === 'connected') {
+        if (wifiReady(owner)) {
           owner.wifiIface = data.iface; owner.wifiRadio = data.radio || ''; owner.wifiKey = '';
-          if (data.state === 'ready') owner.wifiTimer = setTimeout(wizWatchWifi, 10000);
+          owner.wifiTimer = setTimeout(wizWatchWifi, 10000);
           wizDetectEnvironment(); return;
         }
-        if (data.ok === false || data.state === 'done' || data.state === 'cancelled') {
-          owner.wifiJob = ''; wizError(data.message || '无线连接未完成，请重新连接。'); return;
+        if (data.ok === false) {
+          wizError(data.message || '无线连接未完成，请重新连接。'); return;
         }
       }
       owner.busy = 'wifi'; wizRender();
@@ -2279,7 +2306,7 @@
 
   function wizWatchWifi() {
     var owner = wiz;
-    if (!owner || !owner.wifiJob || owner.wifiState !== 'ready') return;
+    if (!owner || !wifiReady(owner)) return;
     if (owner.busy || owner.xhr || owner.watchXhr) { owner.wifiTimer = setTimeout(wizWatchWifi, 10000); return; }
     var xhr = new XMLHttpRequest();
     owner.watchXhr = xhr;
@@ -2293,10 +2320,10 @@
       owner.watchXhr = null;
       if (!owner.root || !document.body.contains(owner.root) ||
           !document.body.classList.contains('modal-overlay-active')) return;
-      if (!owner.wifiJob || owner.wifiState !== 'ready') return;
-      if (!err && data && data.state && data.state !== 'ready') {
-        owner.wifiJob = ''; owner.env = null;
-        wizError(data.message || '无线连接已结束，请返回第一步重新连接。'); return;
+      if (!wifiReady(owner)) return;
+      if (!owner.busy && !owner.xhr && !err && data && wifiEnded(data)) {
+        forgetWizardWifi();
+        wizError(data.message || '无线连接已结束，请重新连接。'); return;
       }
       owner.wifiTimer = setTimeout(wizWatchWifi, 10000);
     }
@@ -2313,21 +2340,18 @@
     var owner = wiz;
     if (owner.wifiTimer) clearTimeout(owner.wifiTimer);
     if (owner.watchXhr) { try { owner.watchXhr.abort(); } catch (e) {} owner.watchXhr = null; }
-    owner.busy = 'wifi'; owner.error = ''; wizRender();
+    owner.busy = 'wifi'; owner.error = ''; owner.wifiState = 'cancelling'; wizRender();
     var deadline = Date.now() + 60000;
-    function clearWifiState() {
-      owner.wifiJob = ''; owner.wifiState = ''; owner.wifiMessage = ''; owner.env = null;
-      owner.wifiIface = ''; owner.wifiRadio = ''; owner.busy = ''; wizRender();
-    }
     function check() {
       if (wiz !== owner) return;
       wizPost('setup_wifi', {action: 'status', job: owner.wifiJob}, function(err, data) {
         if (wiz !== owner) return;
-        if (!err && data && ['failed', 'cancelled', 'connected', 'done', 'missing'].indexOf(data.state) !== -1) {
-          clearWifiState(); return;
+        if (!err && data && wifiEnded(data)) {
+          forgetWizardWifi();
+          if (data.state === 'failed') { wizError(data.message || '无线连接恢复失败，请检查网络状态。'); return; }
+          wizRender(); return;
         }
         if (Date.now() > deadline) {
-          owner.wifiJob = ''; owner.wifiState = ''; owner.env = null;
           wizError(err ? err.message : '恢复原无线配置超时，请刷新状态后重试。');
           return;
         }
@@ -2343,7 +2367,11 @@
   function wizConnectWifi() {
     if (wiz.accessMode !== 'wifi') { wizDetectEnvironment(); return; }
     if (!wiz.ssid) { wizError('请填写校园网 Wi-Fi 名称，或先选择学校预设。'); return; }
-    if (wiz.wifiJob) { wizDetectEnvironment(); return; }
+    if (wifiReady(wiz)) { wizDetectEnvironment(); return; }
+    if (wiz.wifiJob) {
+      wiz.wifiDeadline = Date.now() + 300000;
+      wizPollWifi(); return;
+    }
     var id = '';
     for (var i = 0; i < 32; i++) id += Math.floor(Math.random() * 16).toString(16);
     wiz.wifiJob = id; wiz.wifiState = 'starting'; wiz.busy = 'wifi'; wiz.error = '';
@@ -2420,7 +2448,7 @@
       { label: '更换 Wi-Fi', hidden: !wiz.wifiJob, onclick: wizChangeWifi },
       { label: '下一步', cls: 'cbi-button-action', disabled: !wiz.accessMode, onclick: function() {
         if (wiz.accessMode === 'wired' && !wiz.wiredIface) { wizError('请填写有线出口接口。'); return; }
-        if (wiz.accessMode === 'wifi' && !wiz.wifiJob) { wiz.nextAfterWifi = true; wizConnectWifi(); return; }
+        if (wiz.accessMode === 'wifi' && !wifiReady(wiz)) { wiz.nextAfterWifi = true; wizConnectWifi(); return; }
         wizGo(1);
       } }
     ]));
@@ -2791,6 +2819,10 @@
 
   function wizSave() {
     if (wiz.busy || wiz.saved) return;
+    if (wiz.accessMode === 'wifi' && !wifiReady(wiz)) {
+      wiz.step = 0;
+      wizError('请先确认校园网 Wi-Fi 已连接，再保存账号。'); return;
+    }
     var revision = configRevision();
     if (revision === null) { wizError('配置版本不可用，请刷新页面后重试。'); return; }
     if (!wiz.userId || !wiz.password || wiz.selectedSuffix === null || !wizNormalizeAddress()) { wizError('请检查账号、密码、认证后缀与认证地址。'); return; }

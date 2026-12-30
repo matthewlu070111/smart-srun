@@ -507,7 +507,7 @@ func (m *Maintainer) nextWake(cfg *domain.Config, quiet policy.QuietState,
 		if id == cfg.Selection.ActiveCampusID && m.quietSwitch.owned {
 			continue
 		}
-		if state.inFlight != "" || state.dueAt.IsZero() {
+		if state.inFlight != "" {
 			continue
 		}
 		due := state.dueAt
@@ -517,7 +517,9 @@ func (m *Maintainer) nextWake(cfg *domain.Config, quiet policy.QuietState,
 			// active wizard/update never spins the CPU at 100%.
 			due = now.Add(min(5*time.Second, checkInterval(cfg)))
 		}
-		if due.Before(soonest) {
+		// The first submission has no deadline yet. Only a refusal needs a
+		// short retry in that case. A blocked account may also be past due.
+		if due.After(now) && due.Before(soonest) {
 			soonest = due
 		}
 	}

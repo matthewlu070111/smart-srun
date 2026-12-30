@@ -196,29 +196,37 @@ local function fv(name)
 end
 
 -- 用户自定义预设/运营商存储由守护进程持有（独立 revision + CAS）。
--- 浏览器整份提交，这里只补齐 schema_version/revision 并转交；校验、去重、
--- 上限和与公共目录的冲突检查都在 Go 侧完成，页面不再自己落盘。
+-- 浏览器整份提交。转交前先检查字段和列表是否完整，最终校验和落盘由 Go 负责。
 
 local function sanitize_user_operator(raw)
-    if type(raw) ~= "table" then
+    -- 空字符串明确表示无后缀，不能用它替代缺失或类型错误的字段。
+    if type(raw) ~= "table" or type(raw.suffix) ~= "string" or
+       type(raw.label) ~= "string" or util.trim(raw.label) == "" then
         return nil
     end
-    local item = {
-        suffix = tostring(raw.suffix or ""),
-        label = tostring(raw.label or ""),
-    }
-    if item.suffix == "" and item.label == "" then
-        return nil
+    return { suffix = raw.suffix, label = raw.label }
+end
+
+-- 预设是整份替换。任何一项无效都应拒绝保存，避免把遗漏当成删除。
+local function sanitize_user_list(raw, sanitize)
+    if type(raw) ~= "table" or #raw > USER_PRESETS_MAX_ITEMS then return nil end
+    local items = {}
+    for index in pairs(raw) do
+        if type(index) ~= "number" or index < 1 or index > #raw or index ~= math.floor(index) then return nil end
     end
-    return item
+    for i = 1, #raw do
+        items[i] = sanitize(raw[i])
+        if not items[i] then return nil end
+    end
+    return items
 end
 
 local function sanitize_user_preset(raw)
-    if type(raw) ~= "table" then
+    if type(raw) ~= "table" or type(raw.name) ~= "string" or type(raw.short_name) ~= "string" then
         return nil
     end
-    local name = util.trim(tostring(raw.name or ""))
-    local short_name = util.trim(tostring(raw.short_name or ""))
+    local name = util.trim(raw.name)
+    local short_name = util.trim(raw.short_name)
     if name == "" or not short_name:match("^custom%-[%w_%-]+$") then
         return nil
     end
@@ -246,76 +254,36 @@ local function sanitize_user_preset(raw)
         },
         operators = {},
     }
-    if type(raw.operators) == "table" then
-        for _, op in ipairs(raw.operators) do
-            if #item.operators >= USER_PRESETS_MAX_ITEMS then break end
-            local so = sanitize_user_operator(op)
-            if so then
-                item.operators[#item.operators + 1] = so
-            end
-        end
+    if raw.operators ~= nil then
+        item.operators = sanitize_user_list(raw.operators, sanitize_user_operator)
+        if not item.operators then return nil end
     end
     return item
 end
 
--- 浏览器提交的整份存储只做形状归整：条目原样转交，未知字段保留。
--- schema_version/revision 由本次读到的版本决定，CAS 冲突时由守护进程拒绝。
+-- 只转交表单支持的字段，守护进程按页面加载时的独立版本检查冲突。
 local function shape_user_preset_store(raw, revision)
-    local store = { schema_version = 2, revision = revision, presets = {}, operators = {} }
-    if type(raw) ~= "table" then
-        return store
-    end
-    if type(raw.presets) == "table" then
-        for _, item in ipairs(raw.presets) do
-            -- The shaping keeps every nested object non-empty, which an empty
-            -- Lua table could not express: it would encode as [] and the
-            -- daemon would refuse a preset whose defaults were an array.
-            local shaped = sanitize_user_preset(item)
-            if shaped then
-                store.presets[#store.presets + 1] = shaped
-            end
-        end
-    end
-    if type(raw.operators) == "table" then
-        for _, operator in ipairs(raw.operators) do
-            local shaped = sanitize_user_operator(operator)
-            if shaped then
-                store.operators[#store.operators + 1] = shaped
-            end
-        end
-    end
-    return store
+    if type(raw) ~= "table" then return nil end
+    local presets = sanitize_user_list(raw.presets, sanitize_user_preset)
+    local operators = sanitize_user_list(raw.operators, sanitize_user_operator)
+    if not presets or not operators then return nil end
+    return { schema_version = 2, revision = revision, presets = presets, operators = operators }
 end
 
 function action_user_presets_set()
     local dispatcher = require "luci.dispatcher"
     if not dispatcher.test_post_security() then return end
+    local revision = bridge.config_revision(http.formvalue("expected_revision"))
+    if revision == nil then
+        write_json_response({ ok = false, message = "用户预设版本无效，请刷新页面后再保存" })
+        return
+    end
     local parsed = jsonc.parse(tostring(http.formvalue("data") or ""))
-    if type(parsed) ~= "table" then
+    local store = shape_user_preset_store(parsed, revision)
+    if not store then
         write_json_response({ ok = false, message = "数据格式错误" })
         return
     end
-
-    -- Prefer the browser-supplied revision so concurrent edits across tabs are
-    -- caught by Go's CAS check. Fall back to reading the current revision via
-    -- call_started only when a legacy caller omits expected_revision.
-    local raw_rev = http.formvalue("expected_revision")
-    local revision
-    if raw_rev ~= nil and tostring(raw_rev) ~= "" then
-        revision = bridge.config_revision(raw_rev)
-        if revision == nil then
-            write_json_response({ ok = false, message = "用户预设版本无效，请刷新页面后再保存" })
-            return
-        end
-    else
-        local current, err = rpc.call_started("user_presets.get", nil)
-        if not current then
-            write_json_response({ ok = false, message = rpc.message(err, "无法读取用户预设") })
-            return
-        end
-        revision = tonumber(current.revision) or 0
-    end
-    local store = shape_user_preset_store(parsed, revision)
     local saved, save_err = rpc.call_started("user_presets.set", {
         expected_revision = store.revision,
         document = store,
@@ -324,9 +292,14 @@ function action_user_presets_set()
         write_json_response({ ok = false, message = rpc.message(save_err, "保存用户预设失败") })
         return
     end
+    local next_revision = bridge.config_revision(saved.revision)
+    if next_revision ~= revision + 1 then
+        write_json_response({ ok = false, message = "无法确认用户预设版本，请刷新页面后检查" })
+        return
+    end
     write_json_response({
         ok = true,
-        revision = tonumber(saved.revision) or (store.revision + 1),
+        revision = next_revision,
         presets = #store.presets,
         operators = #store.operators,
     })

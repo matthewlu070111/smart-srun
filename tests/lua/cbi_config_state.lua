@@ -112,6 +112,13 @@ end
 local recovered = request()
 assert(recovered.fields.school:cfgvalue() == "saved-school" and recovered.fields.enabled:cfgvalue() == "1")
 local tables_out = recovered.fields._tables:cfgvalue()
+local function presetsHTML(response)
+    harness.responses["user_presets.get"] = response
+    return recovered.fields._tables:cfgvalue():match('id="smart%-user%-preset%-data"[^>]*>(.-)</textarea>')
+end
+assert(presetsHTML({document = {}}) == "{}", "missing preset revision became writable")
+assert(presetsHTML({revision = 1, document = {revision = 2}}) == "{}", "inconsistent revisions became writable")
+assert(presetsHTML({revision = 0, document = {revision = 0, presets = {}, operators = {}}}) ~= "{}")
 assert(tables_out:find("saved-campus", 1, true))
 assert(tables_out:find('data-smart-action="edit-campus"', 1, true), "H1: buttons must use data-smart-action")
 assert(tables_out:find('data-smart-id="c1"', 1, true), "H1: buttons must use data-smart-id")
